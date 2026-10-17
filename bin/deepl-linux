@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Launcher: runs the package from the source checkout this script lives in.
+here="$(dirname "$(readlink -f "$0")")"
+export PYTHONPATH="$here/..${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m deepl_linux "$@"
