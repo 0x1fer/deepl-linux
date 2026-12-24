@@ -5,6 +5,7 @@ import tempfile
 _TMP = tempfile.TemporaryDirectory()
 os.environ["XDG_CONFIG_HOME"] = os.path.join(_TMP.name, "config")
 os.environ["XDG_DATA_HOME"] = os.path.join(_TMP.name, "data")
+os.environ["XDG_CACHE_HOME"] = os.path.join(_TMP.name, "cache")
 
 import json  # noqa: E402
 import sqlite3  # noqa: E402
@@ -14,6 +15,11 @@ import unittest  # noqa: E402
 from http.server import BaseHTTPRequestHandler, HTTPServer  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
+
+import gi  # noqa: E402
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf  # noqa: E402
 
 from deepl_linux import api, capture, config, history  # noqa: E402
 from deepl_linux.config import Config  # noqa: E402
@@ -213,6 +219,48 @@ class ConfigTest(TempDirTest):
 class OcrCleanupTest(unittest.TestCase):
     def test_joins_wrapped_lines(self):
         self.assertEqual(capture._clean_ocr("one\ntwo\n\nthree  four\n"), "one two\n\nthree four")
+
+
+def png(width, height):
+    pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, width, height)
+    pixbuf.fill(0xFFFFFFFF)
+    return bytes(pixbuf.save_to_bufferv("png", [], [])[1])
+
+
+def png_size(data):
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")  # IHDR
+
+
+class OcrUpscaleTest(unittest.TestCase):
+    def image_given_to_tesseract(self, shot):
+        inputs = []
+
+        def run(cmd, **kwargs):
+            inputs.append(kwargs.get("input"))
+            return subprocess.CompletedProcess(cmd, 0, "0,0 1x1" if kwargs.get("text") else shot, b"")
+
+        with mock.patch.object(capture, "_require", lambda tool, _package: tool), \
+                mock.patch.object(capture, "installed_ocr_languages", lambda: ["eng"]), \
+                mock.patch.object(capture.subprocess, "run", run):
+            capture.ocr_region(["eng"])
+        return inputs[-1]
+
+    def test_image_is_doubled(self):
+        self.assertEqual(png_size(self.image_given_to_tesseract(png(30, 20))), (60, 40))
+
+    def test_huge_image_is_left_alone(self):
+        shot = png(30, 20)
+        with mock.patch.object(capture, "MAX_OCR_PIXELS", 60 * 40 - 1):
+            self.assertEqual(self.image_given_to_tesseract(shot), shot)
+        with mock.patch.object(capture, "MAX_OCR_PIXELS", 60 * 40):
+            self.assertEqual(png_size(self.image_given_to_tesseract(shot)), (60, 40))
+        self.assertEqual(capture.MAX_OCR_PIXELS, 40_000_000)
+
+    def test_failed_scaling_uses_the_original(self):
+        self.assertEqual(self.image_given_to_tesseract(b"not a png"), b"not a png")
+        shot = png(30, 20)
+        with mock.patch.object(GdkPixbuf.Pixbuf, "scale_simple", return_value=None):
+            self.assertEqual(self.image_given_to_tesseract(shot), shot)
 
 
 class OcrLanguageOrderTest(unittest.TestCase):

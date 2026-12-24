@@ -31,9 +31,10 @@ class Translation:
 
 @dataclass
 class Language:
-    code: str
-    name: str
-    supports_formality: bool = False
+    code: str  # upper case, e.g. "DE" or "ZH-HANS"
+    name: str  # in English
+    usable_as_source: bool
+    usable_as_target: bool
 
 
 def host_for_key(key: str) -> str:
@@ -118,10 +119,20 @@ class DeepLClient:
             t["text"].encode()  # a lone surrogate cannot be shown, copied or stored
             return Translation(t["text"], str(t.get("detected_source_language") or ""))
 
-    def languages(self, kind: str = "target") -> list[Language]:
-        result = self._request("GET", "/v2/languages", query={"type": kind})
+    def languages(self) -> list[Language]:
+        """The languages of text translation, source and target ones in one list."""
+        result = self._request("GET", "/v3/languages", query={"resource": "translate_text"})
         with _parsing():
-            return [Language(l["language"], l["name"], l.get("supports_formality", False)) for l in result]
+            if not isinstance(result, list):
+                raise TypeError("languages")
+            found = []
+            for item in result:
+                code, name = item["lang"], item["name"]
+                if not isinstance(name, str):
+                    raise TypeError("name")
+                found.append(Language(code.upper(), name, bool(item.get("usable_as_source")),
+                                      bool(item.get("usable_as_target"))))
+            return found
 
     def usage(self) -> tuple[int, int]:
         result = self._request("GET", "/v2/usage")

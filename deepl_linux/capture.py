@@ -3,6 +3,13 @@
 import shutil
 import subprocess
 
+import gi
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, Gio, GLib  # noqa: E402
+
+MAX_OCR_PIXELS = 40_000_000  # larger images are not scaled up
+
 
 class CaptureError(Exception):
     pass
@@ -65,10 +72,30 @@ def ocr_region(languages: list[str]) -> str | None:
     # Tesseract favours the first language. English first loses letters like ş, ğ and ı,
     # while the other models still read English well, so English goes last.
     langs = "+".join(sorted((l for l in languages if l in installed), key=lambda l: l == "eng")) or "eng"
-    ocr = subprocess.run([tesseract, "stdin", "stdout", "-l", langs], input=shot.stdout, capture_output=True)
+    ocr = subprocess.run([tesseract, "stdin", "stdout", "-l", langs], input=_upscale(shot.stdout),
+                         capture_output=True)
     if ocr.returncode != 0:
         raise CaptureError("OCR başarısız: " + ocr.stderr.decode(errors="replace").strip())
     return _clean_ocr(ocr.stdout.decode(errors="replace"))
+
+
+def _upscale(png: bytes) -> bytes:
+    """Double the image: Tesseract misreads small screen text much less then.
+
+    Returns the original if the result would be too large or scaling fails.
+    """
+    try:
+        stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(png))
+        image = GdkPixbuf.Pixbuf.new_from_stream(stream, None)
+        width, height = image.get_width() * 2, image.get_height() * 2
+        if width * height > MAX_OCR_PIXELS:
+            return png
+        scaled = image.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR)
+        # The PNG only goes through a pipe, so prefer speed to size.
+        ok, data = scaled.save_to_bufferv("png", ["compression"], ["1"])
+        return bytes(data) if ok else png
+    except Exception:  # OCR of the original is better than none
+        return png
 
 
 def installed_ocr_languages() -> list[str]:

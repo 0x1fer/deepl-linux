@@ -45,6 +45,11 @@ https://www.deepl.com/pro-api → Ayarlar → API anahtarı. `DEEPL_AUTH_KEY` or
 
 Hızlı çeviri penceresinde: Ctrl+Enter çeviriyi kopyalar, Esc kapatır.
 
+Dil listesi uygulamayla birlikte gelir. API anahtarı varsa en çok haftada bir arka planda
+güncellenir (`~/.cache/deepl-linux/languages.json`); yeni diller bir sonraki açılışta görünür.
+Ekrandan çeviride küçük yazılar daha doğru okunsun diye görüntü OCR'dan önce 2 kat büyütülür
+(çok büyük alanlar hariç).
+
 ## Test
 
 ```sh

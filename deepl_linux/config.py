@@ -22,10 +22,23 @@ class Config:
     ocr_languages: list[str] = field(default_factory=lambda: ["eng"])
     history_enabled: bool = True
     close_on_copy: bool = True
+    smart_target: bool = True      # text already in the target language goes to the second one
+    second_lang: str = ""          # "" = Turkish for an English target, English otherwise
 
     @property
     def effective_api_key(self) -> str:
         return os.environ.get("DEEPL_AUTH_KEY") or self.api_key
+
+    def second_for(self, target: str) -> str:
+        """The second language to use with this target."""
+        return self.second_lang or ("TR" if base_lang(target) == "EN" else "EN-US")
+
+    def set_target(self, target: str) -> None:
+        """Change the target; picking the second language makes the old target the second one."""
+        old = self.target_lang
+        if base_lang(target) != base_lang(old) and base_lang(target) == base_lang(self.second_for(old)):
+            self.second_lang = old
+        self.target_lang = target
 
     @classmethod
     def load(cls) -> "Config":
@@ -53,6 +66,8 @@ class Config:
             "ocr_languages": lambda v: isinstance(v, list) and all(isinstance(c, str) for c in v),
             "history_enabled": lambda v: isinstance(v, bool),
             "close_on_copy": lambda v: isinstance(v, bool),
+            "smart_target": lambda v: isinstance(v, bool),
+            "second_lang": lambda v: isinstance(v, str) and (v == "" or v in languages.TARGET),
         }
         clean = True
         for name, is_valid in valid.items():
@@ -77,6 +92,11 @@ class Config:
         # ASCII escapes: a lone surrogate in a pasted key could not be encoded as UTF-8.
         _write_private(tmp, json.dumps(asdict(self), indent=2).encode())
         os.replace(tmp, CONFIG_FILE)
+
+
+def base_lang(code: str) -> str:
+    """The language without its variant: EN-GB -> EN."""
+    return code.split("-")[0].upper()
 
 
 def _write_private(path: Path, data: bytes) -> None:

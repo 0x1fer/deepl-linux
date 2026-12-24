@@ -1,0 +1,82 @@
+"""Settings dialog: second language and searchable language lists. Never shown."""
+
+import os
+import tempfile
+
+# Redirect the XDG directories before deepl_linux computes its paths.
+_TMP = tempfile.TemporaryDirectory()
+os.environ["XDG_CONFIG_HOME"] = os.path.join(_TMP.name, "config")
+os.environ["XDG_DATA_HOME"] = os.path.join(_TMP.name, "data")
+os.environ["XDG_CACHE_HOME"] = os.path.join(_TMP.name, "cache")
+
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Gdk, Gtk  # noqa: E402
+
+from deepl_linux import capture, languages, settings  # noqa: E402
+from deepl_linux.config import Config  # noqa: E402
+from deepl_linux.quick import LanguageDropDown  # noqa: E402
+
+DISPLAY = Gdk.Display.get_default()
+
+
+@unittest.skipUnless(DISPLAY, "GTK needs a display")
+class SettingsLanguageTest(unittest.TestCase):
+    def setUp(self):
+        for patcher in (mock.patch.object(capture, "installed_ocr_languages", return_value=[]),
+                        mock.patch.object(settings, "set_autostart"),
+                        mock.patch.object(Config, "save")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def dialog(self, **config):
+        self.app = mock.Mock(config=Config(**config))
+        return settings.SettingsDialog(self.app)
+
+    def select(self, row, code):
+        row.set_selected(row.codes.index(code))
+
+    def test_rows_show_the_saved_values(self):
+        dialog = self.dialog(smart_target=False, second_lang="DE")
+        self.assertEqual(dialog.smart_row.get_title(), "Metin zaten hedef dildeyse ikinci dile çevir")
+        self.assertFalse(dialog.smart_row.get_active())
+        self.assertEqual(dialog.second_row.get_title(), "İkinci dil")
+        self.assertEqual(dialog.second_row.codes[dialog.second_row.get_selected()], "DE")
+        self.assertEqual(dialog.second_row.codes, ["", *languages.TARGET])
+
+    def test_values_are_saved_on_close(self):
+        dialog = self.dialog()
+        dialog.smart_row.set_active(False)
+        self.select(dialog.second_row, "FR")
+        dialog._on_closed()
+        self.assertEqual((self.app.config.smart_target, self.app.config.second_lang), (False, "FR"))
+
+    def test_changing_the_target_to_the_second_language_keeps_the_pair(self):
+        dialog = self.dialog(target_lang="TR")
+        self.select(dialog.target_row, "EN-US")
+        dialog._on_closed()
+        self.assertEqual((self.app.config.target_lang, self.app.config.second_lang), ("EN-US", "TR"))
+
+    def test_a_picked_second_language_wins(self):
+        dialog = self.dialog(target_lang="TR")
+        self.select(dialog.target_row, "EN-US")
+        self.select(dialog.second_row, "DE")
+        dialog._on_closed()
+        self.assertEqual((self.app.config.target_lang, self.app.config.second_lang), ("EN-US", "DE"))
+
+    def test_language_lists_are_searched_by_substring(self):
+        dialog = self.dialog()
+        for row in (dialog.source_row, dialog.target_row, dialog.second_row):
+            self.assertIsNotNone(row.get_expression())  # without it there is no search entry
+            self.assertEqual(row.get_search_match_mode(), Gtk.StringFilterMatchMode.SUBSTRING)
+        dropdown = LanguageDropDown(languages.TARGET, "TR")
+        self.assertEqual(dropdown.get_search_match_mode(), Gtk.StringFilterMatchMode.SUBSTRING)
+
+
+if __name__ == "__main__":
+    unittest.main()

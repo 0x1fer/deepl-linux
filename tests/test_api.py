@@ -5,6 +5,7 @@ import tempfile
 _TMP = tempfile.TemporaryDirectory()
 os.environ["XDG_CONFIG_HOME"] = os.path.join(_TMP.name, "config")
 os.environ["XDG_DATA_HOME"] = os.path.join(_TMP.name, "data")
+os.environ["XDG_CACHE_HOME"] = os.path.join(_TMP.name, "cache")
 os.environ["no_proxy"] = "*"
 os.environ["DEEPL_API_HOST"] = "http://127.0.0.1:9"  # never the real API, even from a stray thread
 
@@ -31,6 +32,7 @@ class Scripted(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.server.requests += 1
+        self.server.path = self.path
         reply = self.server.replies.pop(0) if self.server.replies else (200, OK, {})
         if reply is None:
             self.close_connection = True
@@ -84,9 +86,23 @@ class ErrorTest(ServerTest):
                 with self.assertRaises(api.DeepLError):
                     self.translate()
 
+    def test_languages(self):
+        body = json.dumps([
+            {"lang": "de", "name": "German", "status": "stable", "usable_as_source": True,
+             "usable_as_target": True, "features": {}},
+            {"lang": "zh-Hans", "name": "Chinese (simplified)", "status": "stable",
+             "usable_as_source": False, "usable_as_target": True, "features": {}},
+        ]).encode()
+        self.server.replies = [(200, body, {})]
+        self.assertEqual(api.DeepLClient("good:fx").languages(), [
+            api.Language("DE", "German", True, True),
+            api.Language("ZH-HANS", "Chinese (simplified)", False, True)])
+        self.assertEqual(self.server.path, "/v3/languages?resource=translate_text")
+
     def test_broken_usage_and_language_responses(self):
         for call, body in (("usage", b"[]"), ("usage", b'{"character_count": "x"}'),
-                           ("languages", b"[1]"), ("languages", b'{"a": 1}')):
+                           ("languages", b"[1]"), ("languages", b'{"a": 1}'), ("languages", b"{}"),
+                           ("languages", b'[{"lang": "de"}]'), ("languages", b'[{"lang": 1, "name": "x"}]')):
             with self.subTest(call=call, body=body):
                 self.server.replies = [(200, body, {})]
                 with self.assertRaises(api.DeepLError):

@@ -5,6 +5,7 @@ import tempfile
 _TMP = tempfile.TemporaryDirectory()
 os.environ["XDG_CONFIG_HOME"] = os.path.join(_TMP.name, "config")
 os.environ["XDG_DATA_HOME"] = os.path.join(_TMP.name, "data")
+os.environ["XDG_CACHE_HOME"] = os.path.join(_TMP.name, "cache")
 
 import subprocess  # noqa: E402
 import threading  # noqa: E402
@@ -14,7 +15,7 @@ from types import SimpleNamespace  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from deepl_linux import app as app_mod  # noqa: E402
-from deepl_linux import capture, main_window  # noqa: E402
+from deepl_linux import capture, languages, main_window  # noqa: E402
 from deepl_linux.config import Config  # noqa: E402
 from deepl_linux.quick import QuickWindow  # noqa: E402
 
@@ -131,6 +132,27 @@ class RecordHistoryTest(unittest.TestCase):
         app.config.history_enabled = False
         self.assertIsNone(app.record_history("a", "b", "EN", "TR"))
         self.assertEqual(len(calls), 2)
+
+
+class LanguageRefreshTest(unittest.TestCase):
+    def test_runs_in_a_background_thread_with_the_current_key(self):
+        app = FakeApp()
+        app.config.api_key = "k:fx"
+        threads = []
+
+        class Recorded:
+            def __init__(self, target, args=(), daemon=None):
+                threads.append((target, args, daemon))
+
+            def start(self):
+                pass
+
+        with mock.patch.dict(os.environ, DEEPL_AUTH_KEY=""), \
+                mock.patch.object(app_mod, "threading", SimpleNamespace(Thread=Recorded)), \
+                mock.patch.object(languages, "refresh") as refresh:
+            app.refresh_languages()
+            refresh.assert_not_called()  # nothing on the main thread
+        self.assertEqual(threads, [(refresh, ("k:fx",), True)])
 
 
 class OcrTest(unittest.TestCase):

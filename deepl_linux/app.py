@@ -12,7 +12,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import capture, main_window  # noqa: E402
+from . import capture, languages, main_window  # noqa: E402
 from .config import APP_ID, Config  # noqa: E402
 from .history import History  # noqa: E402
 from .quick import QuickWindow  # noqa: E402
@@ -89,6 +89,12 @@ class DeepLApp(Adw.Application):
                                   ])
         except Exception as e:  # tray is optional
             print(f"Tepsi simgesi oluşturulamadı: {e}", file=sys.stderr)
+
+        self.refresh_languages()
+
+    def refresh_languages(self):
+        """Update the cached language list without delaying startup."""
+        threading.Thread(target=languages.refresh, args=(self.config.effective_api_key,), daemon=True).start()
 
     def do_shutdown(self):
         if self._tray:

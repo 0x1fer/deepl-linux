@@ -7,6 +7,7 @@ import tempfile
 _TMP = tempfile.TemporaryDirectory()
 os.environ["XDG_CONFIG_HOME"] = os.path.join(_TMP.name, "config")
 os.environ["XDG_DATA_HOME"] = os.path.join(_TMP.name, "data")
+os.environ["XDG_CACHE_HOME"] = os.path.join(_TMP.name, "cache")
 os.environ["no_proxy"] = "*"
 os.environ["DEEPL_API_HOST"] = "http://127.0.0.1:9"  # never the real API, even from a stray thread
 
@@ -36,6 +37,21 @@ APP = None
 class FakeDeepL(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+    def do_GET(self):  # /v2/usage
+        server = self.server
+        server.usage_requests.append(self.headers["Authorization"])
+        server.usage_gate.wait(5)
+        if server.usage is None:
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = json.dumps(dict(zip(("character_count", "character_limit"), server.usage))).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -84,6 +100,9 @@ class GtkTest(unittest.TestCase):
         self.server.requests, self.server.status, self.server.detected = [], 200, "EN"
         self.server.gate = threading.Event()
         self.server.gate.set()
+        self.server.usage, self.server.usage_requests = None, []
+        self.server.usage_gate = threading.Event()
+        self.server.usage_gate.set()
         env = mock.patch.dict(os.environ, DEEPL_API_HOST=f"http://127.0.0.1:{self.server.server_port}")
         for patcher in (env, mock.patch.object(quick, "DEBOUNCE_MS", 30),
                         mock.patch.object(quick.QuickWindow, "present", lambda self: None)):
@@ -178,6 +197,7 @@ class QuickTest(GtkTest):
     def test_impossible_swap_is_explained(self):
         self.window._on_swap()  # nothing translated: the source language is unknown
         self.assertEqual(len(self.toasts), 1)
+        self.app.config.smart_target = False
         self.server.detected = "TR"  # detected language equals the target
         self.present("merhaba")
         self.swap()
@@ -355,6 +375,306 @@ class QuickTest(GtkTest):
         self.present("hello")
         self.swap()
         self.assertEqual((self.app.config.source_lang, self.app.config.target_lang), ("TR", "EN-US"))
+
+    # ----- smart target language
+
+    def targets(self):
+        """Target languages asked for since the last call."""
+        targets = [r["target_lang"] for r in self.server.requests]
+        self.server.requests.clear()
+        return targets
+
+    def test_text_in_the_target_language_goes_to_the_second_language(self):
+        self.server.detected = "TR"
+        with mock.patch.object(Config, "save") as save:
+            self.present("merhaba")
+        save.assert_not_called()
+        self.assertEqual(self.targets(), ["TR", "EN-US"])
+        self.assertEqual(self.target_text(), "[EN-US] merhaba")
+        self.assertEqual(self.records, [("merhaba", "TR", "EN-US", None, 1)])
+        self.assertEqual(self.window.status.get_label(), "Türkçe → İngilizce (Amerikan) · 7 karakter")
+        self.assertEqual((self.langs(), self.app.config.target_lang), (("", "TR"), "TR"))
+
+    def test_the_redirect_is_remembered_while_typing(self):
+        self.server.detected = "TR"
+        self.present("merhaba")
+        self.targets()
+        self.type_more(" dünya")
+        self.assertEqual(self.targets(), ["EN-US"])
+        self.server.detected = "DE"  # another language: back to the selected target
+        self.type_more(" hallo")
+        self.assertEqual(self.targets(), ["EN-US", "TR"])
+        self.assertEqual(self.target_text(), "[TR] merhaba dünya hallo")
+        self.assertEqual(self.records[-1][1:4], ("DE", "TR", 1))
+        self.type_more(" welt")
+        self.assertEqual(self.targets(), ["TR"])
+
+    def test_writing_in_the_second_language_returns_to_the_target(self):
+        self.server.detected = "TR"
+        self.present("merhaba")
+        self.targets()
+        self.server.detected = "EN"
+        self.type_more(" hello")
+        self.assertEqual(self.targets(), ["EN-US", "TR"])
+
+    def test_the_redirect_is_forgotten_with_the_session(self):
+        self.server.detected = "TR"
+        self.present("merhaba")
+        self.targets()
+        self.present("selam")
+        self.assertEqual(self.targets(), ["TR", "EN-US"])
+        self.type("")
+        self.type("naber")
+        self.assertEqual(self.targets(), ["TR", "EN-US"])
+
+    def test_english_target_redirects_to_turkish(self):
+        self.app.config.target_lang = "EN-GB"
+        self.present("hello")
+        self.assertEqual(self.targets(), ["EN-GB", "TR"])
+
+    def test_no_extra_request_when_the_second_language_is_the_detected_one(self):
+        self.app.config.second_lang = "EN-US"
+        self.app.config.target_lang = "EN-GB"
+        self.present("hello")
+        self.assertEqual(self.targets(), ["EN-GB"])
+        self.assertEqual(self.target_text(), "[EN-GB] hello")
+        self.type_more(" there")
+        self.assertEqual(self.targets(), ["EN-GB"])
+
+    def test_no_redirect_when_it_does_not_apply(self):
+        self.server.detected = "TR"
+        self.app.config.smart_target = False
+        self.present("merhaba")
+        self.assertEqual(self.targets(), ["TR"])
+        self.app.config.smart_target = True
+        self.present("selam", source="TR", target="TR")  # history entry
+        self.assertEqual(self.targets(), ["TR"])
+        self.present("naber", target="TR")  # history entry with a detected source
+        self.assertEqual(self.targets(), ["TR"])
+        self.app.config.source_lang = "TR"
+        self.present("iyi")
+        self.assertEqual(self.targets(), ["TR"])
+
+    def test_redirected_translation_comes_from_the_cache(self):
+        self.server.detected = "TR"
+        self.present("merhaba")
+        self.targets()
+        self.present("merhaba")
+        self.assertEqual((self.targets(), self.target_text()), ([], "[EN-US] merhaba"))
+
+    def test_no_follow_up_for_a_dropped_response(self):
+        self.server.detected = "TR"
+        self.server.gate.clear()
+        self.window.present_with_text("merhaba")
+        pump(0.1)
+        self.window.source_view.get_buffer().set_text("")
+        self.settle()
+        self.assertEqual((self.targets(), self.records), (["TR"], []))
+
+    def test_error_of_the_second_request_is_shown(self):
+        def translate(_client, _text, target, *_):
+            if target != "TR":
+                raise quick.DeepLError("olmadı")
+            return Translation("merhaba", "TR")
+
+        with mock.patch.object(quick.DeepLClient, "translate", translate):
+            self.present("merhaba")
+        self.assertEqual((self.window.status.get_label(), self.target_text(), self.records), ("olmadı", "", []))
+        self.assertFalse(self.window.spinner.get_visible())
+
+    def test_swap_and_open_use_the_shown_target(self):
+        self.server.detected = "TR"
+        self.present("merhaba")
+        opened = []
+        self.app.show_main = lambda *args: opened.append(args)
+        self.addCleanup(self.app.__dict__.pop, "show_main", None)
+        with mock.patch.object(self.window, "close"):
+            self.window._on_open_main()
+        self.assertEqual(opened, [("merhaba", "TR", "EN-US")])
+        self.server.detected = "EN"
+        self.swap()
+        self.assertEqual(self.requests(), [("EN", "TR", "[EN-US] merhaba")])
+        self.assertEqual((self.app.config.source_lang, self.app.config.target_lang), ("EN", "TR"))
+
+    def test_picking_the_second_language_keeps_the_pair(self):
+        self.window.target_dd.select("EN-GB")
+        self.settle()
+        self.assertEqual((self.app.config.target_lang, self.app.config.second_lang), ("EN-GB", "TR"))
+
+    def test_swapping_to_the_second_language_keeps_the_pair(self):
+        self.present("hello")
+        self.swap()
+        self.assertEqual((self.app.config.target_lang, self.app.config.second_lang), ("EN-US", "TR"))
+
+    # ----- quota indicator
+
+    def wait_for(self, condition):
+        end = time.monotonic() + 3
+        while not condition() and time.monotonic() < end:
+            pump()
+        self.assertTrue(condition())
+
+    def show_quota(self, used, limit):
+        self.server.usage = (used, limit)
+        self.present("")
+        self.wait_for(lambda: self.window._usage == [used, limit])
+
+    def quota_classes(self):
+        return {"warning", "error"} & set(self.window.quota.get_css_classes())
+
+    def test_quota_is_shown(self):
+        self.assertFalse(self.window.quota.get_visible())
+        self.show_quota(69647, 500000)
+        self.assertTrue(self.window.quota.get_visible())
+        self.assertEqual(self.window.quota.get_label(), "Kota: %13")
+        self.assertEqual(self.window.quota.get_tooltip_text(), "69.647 / 500.000 karakter")
+        self.assertEqual(self.quota_classes(), set())
+
+    def test_translated_characters_are_added_locally(self):
+        self.show_quota(1000, 500000)
+        self.present("hello")
+        self.present("hello")  # from the cache: free
+        self.assertEqual(self.window._usage, [1005, 500000])
+        self.assertEqual(self.window.quota.get_tooltip_text(), "1.005 / 500.000 karakter")
+        self.server.status = 403
+        self.present("failed")
+        self.assertEqual(self.window._usage, [1005, 500000])
+        self.assertEqual(len(self.server.usage_requests), 1)
+
+    def test_quota_warning_and_error(self):
+        with mock.patch.object(quick, "USAGE_INTERVAL", 0):
+            for used, classes in ((89, set()), (90, {"warning"}), (100, {"error"}), (10, set())):
+                self.show_quota(used, 100)
+                self.assertEqual(self.quota_classes(), classes, used)
+
+    def test_quota_is_hidden_without_a_real_limit(self):
+        with mock.patch.object(quick, "USAGE_INTERVAL", 0):
+            for limit in (0, 1_000_000_000_000):
+                self.show_quota(5, 100)
+                self.show_quota(5, limit)
+                self.assertFalse(self.window.quota.get_visible(), limit)
+
+    def test_quota_is_asked_at_most_every_ten_minutes(self):
+        self.assertEqual(quick.USAGE_INTERVAL, 600)
+        self.show_quota(1, 100)
+        self.present("")
+        self.assertEqual(len(self.server.usage_requests), 1)
+        later = time.monotonic() + 601
+        with mock.patch.object(quick, "_now", lambda: later):
+            self.present("")
+        self.wait_for(lambda: len(self.server.usage_requests) == 2)
+
+    def test_quota_errors_are_silent(self):
+        self.present("")
+        self.wait_for(lambda: self.server.usage_requests)
+        self.assertFalse(self.window.quota.get_visible())
+        self.assertEqual(self.toasts, [])
+        with mock.patch.object(quick, "USAGE_INTERVAL", 0):
+            self.show_quota(1, 100)
+            self.server.usage = None
+            self.present("")
+            self.wait_for(lambda: len(self.server.usage_requests) == 3)
+        self.assertEqual(self.window.quota.get_label(), "Kota: %1")
+
+    def test_quota_is_asked_again_for_a_new_key(self):
+        self.show_quota(1, 100)
+        self.server.usage_gate.clear()
+        self.server.usage = (50, 100)
+        self.app.config.api_key = "other:fx"
+        self.window.refresh_key_banner()  # what the app does after a settings change
+        self.assertFalse(self.window.quota.get_visible())
+        self.server.usage_gate.set()
+        self.wait_for(lambda: self.window.quota.get_label() == "Kota: %50")
+        self.assertEqual(self.server.usage_requests[-1], "DeepL-Auth-Key other:fx")
+        self.app.config.api_key = ""
+        self.window.refresh_key_banner()
+        self.assertFalse(self.window.quota.get_visible())
+
+    def test_quota_does_not_delay_the_translation(self):
+        self.addCleanup(self.server.usage_gate.set)
+        self.server.usage_gate.clear()
+        self.present("hello")
+        self.assertEqual(self.target_text(), "[TR] hello")
+
+    def test_quota_floor_does_not_warn_early(self):
+        self.show_quota(896, 1000)
+        self.assertEqual((self.window.quota.get_label(), self.quota_classes()), ("Kota: %89", set()))
+
+    def test_characters_translated_during_the_first_quota_request_are_kept(self):
+        self.addCleanup(self.server.usage_gate.set)
+        self.server.usage_gate.clear()
+        self.server.usage = (1000, 500000)
+        self.present("hello")
+        self.server.usage_gate.set()
+        self.wait_for(lambda: self.window._usage is not None)
+        self.assertEqual(self.window._usage, [1005, 500000])
+
+    def test_characters_translated_during_a_later_quota_request_are_kept(self):
+        self.addCleanup(self.server.usage_gate.set)
+        self.show_quota(1000, 500000)
+        self.present("before")  # counted before the next request: not added to its answer
+        self.server.usage_gate.clear()
+        self.server.usage = (2000, 500000)
+        with mock.patch.object(quick, "USAGE_INTERVAL", 0):
+            self.present("hello")
+        self.server.usage_gate.set()
+        self.wait_for(lambda: self.window._usage[0] >= 2000)
+        self.assertEqual(self.window._usage, [2005, 500000])
+
+    # ----- answers arriving after the text or the settings changed
+
+    def send_and_hold(self, text):
+        """Present a text and return once its request waits at the server."""
+        self.server.gate.clear()
+        self.window.present_with_text(text)
+        self.wait_for(lambda: self.server.requests)
+
+    def answer_while_pending(self, text):
+        """The answer for `text` arrives while more typed text waits for the debounce."""
+        self.send_and_hold(text)
+        with mock.patch.object(quick, "DEBOUNCE_MS", 500):
+            buf = self.window.source_view.get_buffer()
+            buf.insert(buf.get_end_iter(), " two")
+        self.server.gate.set()
+        pump(0.15)
+        self.assertTrue(self.window._debounce_id)
+
+    def test_outdated_answer_is_neither_shown_nor_recorded(self):
+        self.app.config.smart_target = False
+        self.show_quota(1000, 500000)
+        self.answer_while_pending("one")
+        self.assertEqual((self.target_text(), self.records), ("", []))
+        self.assertEqual((self.window.spinner.get_visible(), self.window.status.get_label()),
+                         (True, "Çevriliyor…"))
+        self.assertEqual(self.window._usage, [1003, 500000])  # it was billed
+        self.settle()
+        self.assertEqual(self.target_text(), "[TR] one two")
+        self.assertEqual([r[0] for r in self.records], ["one two"])
+        self.assertFalse(self.window.spinner.get_visible())
+        self.present("one")  # the outdated answer was cached
+        self.assertEqual([r[2] for r in self.requests()], ["one", "one two"])
+
+    def test_outdated_answer_starts_no_second_request(self):
+        self.server.detected = "TR"
+        self.answer_while_pending("merhaba")
+        self.assertEqual(self.targets(), ["TR"])
+        self.settle()
+        self.assertEqual(self.targets(), ["TR", "EN-US"])
+
+    def assert_first_answer_is_final(self, change):
+        self.server.detected = "TR"
+        self.send_and_hold("merhaba")
+        change()
+        self.settle()
+        self.assertEqual((self.targets(), self.target_text()), (["TR"], "[TR] merhaba"))
+        self.assertEqual(self.records, [("merhaba", "TR", "TR", None, 1)])
+        self.assertFalse(self.window.spinner.get_visible())
+
+    def test_no_second_request_after_smart_target_is_turned_off(self):
+        self.assert_first_answer_is_final(lambda: setattr(self.app.config, "smart_target", False))
+
+    def test_no_second_request_after_the_key_changes(self):
+        self.assert_first_answer_is_final(lambda: setattr(self.app.config, "api_key", "other:fx"))
 
 
 class HistoryWindowTest(GtkTest):

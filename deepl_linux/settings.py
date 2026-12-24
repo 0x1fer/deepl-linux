@@ -35,7 +35,11 @@ class SettingsDialog(Adw.PreferencesDialog):
         formality = {"default": "Varsayılan", "prefer_more": "Resmi", "prefer_less": "Samimi"}
         self.formality_row = self._combo("Hitap biçimi", formality, cfg.formality)
         self.close_row = Adw.SwitchRow(title="Kopyalayınca pencereyi kapat", active=cfg.close_on_copy)
-        for row in (self.source_row, self.target_row, self.formality_row, self.close_row):
+        self.smart_row = Adw.SwitchRow(title="Metin zaten hedef dildeyse ikinci dile çevir",
+                                       active=cfg.smart_target)
+        self.second_row = self._combo("İkinci dil", {"": "Otomatik", **languages.TARGET}, cfg.second_lang)
+        for row in (self.source_row, self.target_row, self.smart_row, self.second_row,
+                    self.formality_row, self.close_row):
             tr_group.add(row)
 
         # --- OCR
@@ -73,6 +77,9 @@ class SettingsDialog(Adw.PreferencesDialog):
     @staticmethod
     def _combo(title: str, choices: dict[str, str], selected: str) -> Adw.ComboRow:
         row = Adw.ComboRow(title=title, model=Gtk.StringList.new(list(choices.values())), enable_search=True)
+        # Without an expression there is no search entry.
+        row.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+        row.set_search_match_mode(Gtk.StringFilterMatchMode.SUBSTRING)
         row.codes = list(choices)
         if selected in row.codes:
             row.set_selected(row.codes.index(selected))
@@ -122,7 +129,13 @@ class SettingsDialog(Adw.PreferencesDialog):
         cfg = self.app.config
         cfg.api_key = self.key_row.get_text().strip()
         cfg.source_lang = self.source_row.codes[self.source_row.get_selected()]
-        cfg.target_lang = self.target_row.codes[self.target_row.get_selected()]
+        target = self.target_row.codes[self.target_row.get_selected()]
+        second = self.second_row.codes[self.second_row.get_selected()]
+        if second == cfg.second_lang:
+            cfg.set_target(target)  # may move the old target into the second language
+        else:
+            cfg.target_lang, cfg.second_lang = target, second
+        cfg.smart_target = self.smart_row.get_active()
         cfg.formality = self.formality_row.codes[self.formality_row.get_selected()]
         cfg.close_on_copy = self.close_row.get_active()
         cfg.history_enabled = self.history_row.get_active()
