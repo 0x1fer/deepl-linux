@@ -102,6 +102,19 @@ class SettingsDialog(Adw.PreferencesDialog):
         threading.Thread(target=work, daemon=True).start()
 
     def _on_clear_history(self, *_):
+        dialog = Adw.AlertDialog(heading="Geçmiş temizlensin mi?",
+                                 body="Kayıtlı tüm çeviriler kalıcı olarak silinecek.")
+        dialog.add_response("cancel", "Vazgeç")
+        dialog.add_response("clear", "Temizle")
+        dialog.set_response_appearance("clear", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_clear_response)
+        dialog.present(self)
+
+    def _on_clear_response(self, _dialog, response):
+        if response != "clear":
+            return
         self.app.history.clear()
         self.add_toast(Adw.Toast(title="Geçmiş temizlendi"))
 

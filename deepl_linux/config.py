@@ -5,6 +5,8 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import languages
+
 APP_ID = "io.github.deepl_linux"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "deepl-linux"
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "deepl-linux"
@@ -28,17 +30,58 @@ class Config:
     @classmethod
     def load(cls) -> "Config":
         try:
-            raw = json.loads(CONFIG_FILE.read_text())
-        except (FileNotFoundError, json.JSONDecodeError):
+            data = CONFIG_FILE.read_bytes()
+        except OSError:
             return cls()
-        known = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
-        return cls(**known)
+        return cls._parse(data)[0]
+
+    @classmethod
+    def _parse(cls, data: bytes) -> tuple["Config", bool]:
+        """Return the settings and whether all of the file could be used."""
+        config = cls()
+        try:
+            raw = json.loads(data.decode())
+        except (ValueError, RecursionError):
+            return config, False
+        if not isinstance(raw, dict):
+            return config, False
+        valid = {
+            "api_key": lambda v: isinstance(v, str),
+            "source_lang": lambda v: isinstance(v, str) and v in languages.SOURCE,
+            "target_lang": lambda v: isinstance(v, str) and v in languages.TARGET,
+            "formality": lambda v: isinstance(v, str),
+            "ocr_languages": lambda v: isinstance(v, list) and all(isinstance(c, str) for c in v),
+            "history_enabled": lambda v: isinstance(v, bool),
+            "close_on_copy": lambda v: isinstance(v, bool),
+        }
+        clean = True
+        for name, is_valid in valid.items():
+            if name not in raw:
+                continue
+            if is_valid(raw[name]):
+                setattr(config, name, raw[name])
+            else:
+                clean = False
+        return config, clean
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        # Don't lose a damaged or hand-edited file: keep a copy before overwriting it.
+        try:
+            old = CONFIG_FILE.read_bytes()
+        except FileNotFoundError:
+            old = None
+        if old is not None and not self._parse(old)[1]:
+            _write_private(CONFIG_FILE.with_name(CONFIG_FILE.name + ".bak"), old)
         tmp = CONFIG_FILE.with_suffix(".tmp")
-        # The file holds the API key, so keep it private.
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(asdict(self), f, indent=2, ensure_ascii=False)
+        # ASCII escapes: a lone surrogate in a pasted key could not be encoded as UTF-8.
+        _write_private(tmp, json.dumps(asdict(self), indent=2).encode())
         os.replace(tmp, CONFIG_FILE)
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    # The file holds the API key, so keep it private, even if it already existed.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(fd, 0o600)
+        f.write(data)

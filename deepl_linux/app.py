@@ -1,5 +1,6 @@
 """Single-instance application: a background service plus windows opened on demand."""
 
+import re
 import sys
 import threading
 import urllib.parse
@@ -17,6 +18,9 @@ from .history import History  # noqa: E402
 from .quick import QuickWindow  # noqa: E402
 
 ICON_DIR = Path(__file__).resolve().parent.parent / "data" / "icons"
+# Matched against the whole netloc: user names, backslashes and escapes are rejected,
+# because the browser may read them as a different host than urllib does.
+DEEPL_NETLOC = re.compile(r"([a-z0-9-]+\.)*deepl\.com(:[0-9]*)?", re.ASCII | re.IGNORECASE)
 
 
 class DeepLApp(Adw.Application):
@@ -28,6 +32,7 @@ class DeepLApp(Adw.Application):
         self._quick = self._history_win = None
         self._tray = None
         self._ocr_running = False
+        self._selection_generation = 0
 
         options = [
             ("quick", "q", "Seçili metni hızlı çeviri penceresinde çevir"),
@@ -129,7 +134,30 @@ class DeepLApp(Adw.Application):
     # ----- features
 
     def translate_selection(self):
-        self.show_quick(capture.selected_text())
+        self._selection_generation += 1
+        gen = self._selection_generation
+
+        # wl-paste may wait for the selection owner, which can be our own window: keep it off the main loop.
+        def work():
+            text = error = None
+            try:
+                text = capture.selected_text()
+            except capture.CaptureError as e:
+                error = str(e)
+            except Exception as e:
+                error = f"Beklenmeyen hata: {e}"
+            GLib.idle_add(self._selection_done, gen, text, error)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _selection_done(self, gen, text, error):
+        if gen != self._selection_generation:
+            return False  # a newer request superseded this one
+        if error:
+            self.notify("Seçili metin okunamadı", error)
+        else:
+            self.show_quick(text)
+        return False
 
     def translate_screen_region(self):
         if self._ocr_running:
@@ -137,33 +165,41 @@ class DeepLApp(Adw.Application):
         self._ocr_running = True
 
         def work():
+            text = error = None
             try:
-                text = capture.ocr_region(self.config.ocr_languages)
-                if text is None:
-                    return  # selection cancelled
-                GLib.idle_add(self._ocr_done, text, None)
+                text = capture.ocr_region(self.config.ocr_languages)  # None: selection cancelled
             except capture.CaptureError as e:
-                GLib.idle_add(self._ocr_done, None, str(e))
-            finally:
-                self._ocr_running = False
+                error = str(e)
+            except Exception as e:
+                error = f"Beklenmeyen hata: {e}"
+            GLib.idle_add(self._ocr_done, text, error, hidden)
 
         # Hide our own windows so they don't cover the area being captured.
-        for w in self.get_windows():
+        hidden = [w for w in self.get_windows() if w.get_visible()]
+        for w in hidden:
             w.set_visible(False)
         GLib.timeout_add(150, lambda: threading.Thread(target=work, daemon=True).start() and False)
 
-    def _ocr_done(self, text, error):
+    def _ocr_done(self, text, error, hidden):
+        self._ocr_running = False
+        if text:
+            self.show_quick(text)
+            return False
+        for w in hidden:
+            w.set_visible(True)
         if error:
             self.notify("Ekrandan çeviri başarısız", error)
-        elif not text:
+        elif text is not None:
             self.notify("Metin bulunamadı", "Seçilen alanda okunabilir metin yok.")
-        else:
-            self.show_quick(text)
         return False
 
     def handle_uri(self, uri: str):
         """deepl:// links (the Windows app's URL protocol) and plain text/URLs."""
-        parsed = urllib.parse.urlparse(uri)
+        try:
+            parsed = urllib.parse.urlparse(uri)
+        except ValueError:  # e.g. unbalanced "[": not a link, just text
+            self.show_quick(uri)
+            return
         if parsed.scheme == "deepl":
             query = urllib.parse.parse_qs(parsed.query)
             text = query.get("text", [""])[0]
@@ -174,7 +210,7 @@ class DeepLApp(Adw.Application):
                 self.show_quick(text)
             else:
                 self.show_main()
-        elif parsed.scheme in ("http", "https") and parsed.hostname and parsed.hostname.endswith("deepl.com"):
+        elif parsed.scheme in ("http", "https") and DEEPL_NETLOC.fullmatch(parsed.netloc):
             main_window.show_page("translator", uri)
         else:
             self.show_quick(uri)
@@ -182,6 +218,7 @@ class DeepLApp(Adw.Application):
     # ----- windows
 
     def show_quick(self, text: str = "", source: str | None = None, target: str | None = None):
+        self._selection_generation += 1  # a selection still being read must not replace this text
         if self._quick is None:
             self._quick = QuickWindow(self)
         self._quick.present_with_text(text, source, target)
@@ -207,14 +244,28 @@ class DeepLApp(Adw.Application):
     # ----- helpers
 
     def on_config_changed(self):
-        if self._quick:
-            self._quick.refresh_key_banner()
-            self._quick.source_dd.select(self.config.source_lang)
-            self._quick.target_dd.select(self.config.target_lang)
+        quick = self._quick
+        if not quick:
+            return
+        quick.refresh_key_banner()
+        if quick._temporary_langs:
+            return  # showing a history entry; the new defaults apply from the next text on
+        before = quick.source_dd.code, quick.target_dd.code
+        source, target = self.config.source_lang, self.config.target_lang
+        # Each select() would otherwise save the half-updated pair back into the config.
+        quick._keep_defaults = True
+        try:
+            quick.source_dd.select(source)
+            quick.target_dd.select(target)
+        finally:
+            quick._keep_defaults = False
+        if (quick.source_dd.code, quick.target_dd.code) != before:
+            quick._translate_now()
 
-    def record_history(self, source_text, target_text, source_lang, target_lang):
-        if self.config.history_enabled:
-            self.history.add(source_text, target_text, source_lang, target_lang)
+    def record_history(self, source_text, target_text, source_lang, target_lang, replace_id=None) -> int | None:
+        if not self.config.history_enabled:
+            return None
+        return self.history.add(source_text, target_text, source_lang, target_lang, replace_id=replace_id)
 
     def notify(self, title: str, body: str):
         n = Gio.Notification.new(title)

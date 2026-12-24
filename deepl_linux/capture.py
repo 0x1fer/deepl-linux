@@ -16,23 +16,35 @@ def _require(tool: str, package: str) -> str:
 
 
 def selected_text() -> str:
-    """Return the highlighted text (primary selection), falling back to the clipboard."""
+    """Return the highlighted text (primary selection), or "" if nothing is selected.
+
+    The clipboard is deliberately not read: it may hold passwords, and the result is sent to DeepL.
+    """
     wl_paste = _require("wl-paste", "wl-clipboard")
-    for args in (["--primary"], []):
-        try:
-            out = subprocess.run([wl_paste, *args, "--no-newline", "--type", "text"],
-                                 capture_output=True, timeout=3)
-        except subprocess.TimeoutExpired:
-            continue
-        text = out.stdout.decode(errors="replace").strip()
-        if out.returncode == 0 and text:
-            return text
-    return ""
+    try:
+        out = subprocess.run([wl_paste, "--primary", "--no-newline", "--type", "text"],
+                             capture_output=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise CaptureError(f"Seçim okunamadı: {e}") from e
+    if out.returncode != 0:
+        error = out.stderr.decode(errors="replace").strip()
+        # wl-paste's two ways of saying that there is no text selection.
+        if "Nothing is copied" in error or "suitable type" in error:
+            return ""
+        raise CaptureError(f"Seçim okunamadı: {error or f'wl-paste çıkış kodu {out.returncode}'}")
+    return out.stdout.decode(errors="replace").strip()
 
 
 def copy_to_clipboard(text: str) -> None:
     wl_copy = _require("wl-copy", "wl-clipboard")
-    subprocess.run([wl_copy], input=text.encode(), timeout=3, check=False)
+    try:
+        # No pipes for output: wl-copy forks a server that would keep them open.
+        result = subprocess.run([wl_copy], input=text.encode(), stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise CaptureError(f"Panoya kopyalanamadı: {e}") from e
+    if result.returncode != 0:
+        raise CaptureError(f"Panoya kopyalanamadı (wl-copy çıkış kodu {result.returncode}).")
 
 
 def ocr_region(languages: list[str]) -> str | None:
@@ -49,7 +61,10 @@ def ocr_region(languages: list[str]) -> str | None:
     if shot.returncode != 0:
         raise CaptureError("Ekran görüntüsü alınamadı: " + shot.stderr.decode(errors="replace").strip())
 
-    langs = "+".join(l for l in languages if l in installed_ocr_languages()) or "eng"
+    installed = installed_ocr_languages()
+    # Tesseract favours the first language. English first loses letters like ş, ğ and ı,
+    # while the other models still read English well, so English goes last.
+    langs = "+".join(sorted((l for l in languages if l in installed), key=lambda l: l == "eng")) or "eng"
     ocr = subprocess.run([tesseract, "stdin", "stdout", "-l", langs], input=shot.stdout, capture_output=True)
     if ocr.returncode != 0:
         raise CaptureError("OCR başarısız: " + ocr.stderr.decode(errors="replace").strip())

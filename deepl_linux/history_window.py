@@ -63,7 +63,11 @@ class HistoryWindow(Adw.ApplicationWindow):
         return row
 
     def _copy(self, text: str) -> None:
-        capture.copy_to_clipboard(text)
+        try:
+            capture.copy_to_clipboard(text)
+        except capture.CaptureError as e:
+            self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(str(e))))
+            return
         self.toasts.add_toast(Adw.Toast(title="Kopyalandı", timeout=2))
 
     def _on_row_activated(self, _list, row):

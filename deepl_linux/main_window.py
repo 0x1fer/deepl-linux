@@ -44,7 +44,8 @@ def open_url(url: str) -> None:
         Gio.AppInfo.launch_default_for_uri(url, None)
         return
     profile = DATA_DIR / "browser"
-    profile.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)  # also holds the translation history
+    profile.mkdir(exist_ok=True)
     subprocess.Popen(
         [browser, f"--user-data-dir={profile}", "--class=deepl-linux", "--no-first-run",
          "--no-default-browser-check", f"--app={url}"],
