@@ -12,8 +12,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import capture, languages, main_window  # noqa: E402
+from . import __version__, capture, languages, main_window, paste  # noqa: E402
+from .api import DeepLClient  # noqa: E402
 from .config import APP_ID, Config  # noqa: E402
+from .glossary import Glossary  # noqa: E402
 from .history import History  # noqa: E402
 from .quick import QuickWindow  # noqa: E402
 
@@ -21,15 +23,27 @@ ICON_DIR = Path(__file__).resolve().parent.parent / "data" / "icons"
 # Matched against the whole netloc: user names, backslashes and escapes are rejected,
 # because the browser may read them as a different host than urllib does.
 DEEPL_NETLOC = re.compile(r"([a-z0-9-]+\.)*deepl\.com(:[0-9]*)?", re.ASCII | re.IGNORECASE)
+LANGUAGE_CHECK_INTERVAL = 24 * 3600  # seconds
+
+
+def _window_to_paste_into() -> dict | None:
+    """The focused window, unless it is one of ours."""
+    try:
+        window = paste.active_window()
+    except Exception:  # pasting is optional: the translation must still happen
+        return None
+    return None if window and window["class"] == APP_ID else window
 
 
 class DeepLApp(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID,
-                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE | Gio.ApplicationFlags.HANDLES_OPEN)
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.config = Config.load()
         self.history = History()
-        self._quick = self._history_win = None
+        self.glossary = Glossary()
+        self._glossary_key = self.config.effective_api_key  # to notice a change of account
+        self.paste_window: dict | None = None  # where the text being translated came from
+        self._quick = self._history_win = self._glossary_win = self._document_win = None
         self._tray = None
         self._ocr_running = False
         self._selection_generation = 0
@@ -43,6 +57,7 @@ class DeepLApp(Adw.Application):
             ("settings", 0, "Ayarları aç"),
             ("background", "b", "Pencere açmadan arka planda başlat"),
             ("quit", 0, "Çalışan örneği kapat"),
+            ("version", 0, "Sürümü yazıp çık"),
         ]
         for long, short, desc in options:
             self.add_main_option(long, ord(short) if short else 0, GLib.OptionFlags.NONE,
@@ -51,6 +66,12 @@ class DeepLApp(Adw.Application):
                              "Verilen metni hızlı çeviri penceresinde çevir", "METİN")
 
     # ----- lifecycle
+
+    def do_handle_local_options(self, options):
+        if options.contains("version"):  # answered here, without contacting a running copy
+            print(f"deepl-linux {__version__}", flush=True)
+            return 0
+        return -1  # go on as usual
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -65,7 +86,9 @@ class DeepLApp(Adw.Application):
             ("show-main", lambda *_: self.show_main(), None),
             ("history", lambda *_: self.show_history(), None),
             ("settings", lambda *_: self.show_settings(), "<Control>comma"),
-            ("quit", lambda *_: self.quit(), "<Control>q"),
+            ("glossary", lambda *_: self.show_glossary(), None),
+            ("documents", lambda *_: self.show_documents(), None),
+            ("quit",lambda *_: self.quit(), "<Control>q"),
         ]:
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", callback)
@@ -82,6 +105,8 @@ class DeepLApp(Adw.Application):
                                       ("Ekrandan çevir (OCR)", self.translate_screen_region),
                                       (None, None),
                                       ("Ana pencere", self.show_main),
+                                      ("Belge çevir", self.show_documents),
+                                      ("Terim sözlüğü", self.show_glossary),
                                       ("Geçmiş", self.show_history),
                                       ("Ayarlar", self.show_settings),
                                       (None, None),
@@ -91,10 +116,33 @@ class DeepLApp(Adw.Application):
             print(f"Tepsi simgesi oluşturulamadı: {e}", file=sys.stderr)
 
         self.refresh_languages()
+        GLib.timeout_add_seconds(LANGUAGE_CHECK_INTERVAL, self._daily_check)
+        self.glossary.use_key(self.config.effective_api_key)
+        # With nothing pending this stays off the network, but notices a key changed meanwhile.
+        if self.glossary.pending or self.glossary.terms:
+            self.sync_glossary()
 
     def refresh_languages(self):
         """Update the cached language list without delaying startup."""
         threading.Thread(target=languages.refresh, args=(self.config.effective_api_key,), daemon=True).start()
+
+    def _daily_check(self) -> bool:
+        self.refresh_languages()  # the app may run for weeks
+        return True  # keep the timer
+
+    def sync_glossary(self):
+        """Send the glossary to DeepL in the background. After a failure it stays pending."""
+        key = self.config.effective_api_key
+        if not key:
+            return
+
+        def work():
+            try:
+                self.glossary.sync(DeepLClient(key))
+            except Exception as e:
+                print(f"Sözlük eşitlenemedi: {e}", file=sys.stderr)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def do_shutdown(self):
         if self._tray:
@@ -103,10 +151,6 @@ class DeepLApp(Adw.Application):
 
     def do_activate(self):
         self.show_quick()
-
-    def do_open(self, files, _n, _hint):
-        for f in files:
-            self.handle_uri(f.get_uri())
 
     def do_command_line(self, cmdline):
         opts = cmdline.get_options_dict().end().unpack()
@@ -146,24 +190,49 @@ class DeepLApp(Adw.Application):
         # wl-paste may wait for the selection owner, which can be our own window: keep it off the main loop.
         def work():
             text = error = None
+            window = _window_to_paste_into()  # asked before our window takes the focus
             try:
                 text = capture.selected_text()
             except capture.CaptureError as e:
                 error = str(e)
             except Exception as e:
                 error = f"Beklenmeyen hata: {e}"
-            GLib.idle_add(self._selection_done, gen, text, error)
+            GLib.idle_add(self._selection_done, gen, text, error, window)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _selection_done(self, gen, text, error):
+    def _selection_done(self, gen, text, error, window=None):
         if gen != self._selection_generation:
             return False  # a newer request superseded this one
         if error:
             self.notify("Seçili metin okunamadı", error)
         else:
-            self.show_quick(text)
+            # Without a selection there is nothing that a translation could replace.
+            self.show_quick(text, paste_window=window if text else None)
         return False
+
+    def paste_translation(self, text: str):
+        """Put the translation where the selected text came from."""
+        window = self.paste_window
+        try:
+            capture.copy_to_clipboard(text)
+        except capture.CaptureError as e:
+            self.notify("Yapıştırılamadı", str(e))
+            return
+        if window is None:
+            self.notify("Yapıştırılamadı", "Hedef pencere bilinmiyor. Çeviri panoda.")
+            return
+        if self._quick:
+            self._quick.set_visible(False)
+
+        def work():
+            try:
+                paste.paste_into(window)
+            except Exception as e:
+                message = str(e) if isinstance(e, paste.PasteError) else f"Beklenmeyen hata: {e}"
+                GLib.idle_add(self.notify, "Yapıştırılamadı", f"{message} Çeviri panoda.")
+
+        threading.Thread(target=work, daemon=True).start()
 
     def translate_screen_region(self):
         if self._ocr_running:
@@ -223,8 +292,10 @@ class DeepLApp(Adw.Application):
 
     # ----- windows
 
-    def show_quick(self, text: str = "", source: str | None = None, target: str | None = None):
+    def show_quick(self, text: str = "", source: str | None = None, target: str | None = None,
+                   paste_window: dict | None = None):
         self._selection_generation += 1  # a selection still being read must not replace this text
+        self.paste_window = paste_window  # set before the window asks for the translation
         if self._quick is None:
             self._quick = QuickWindow(self)
         self._quick.present_with_text(text, source, target)
@@ -238,6 +309,18 @@ class DeepLApp(Adw.Application):
             self._history_win = HistoryWindow(self)
         self._history_win.present()
 
+    def show_glossary(self):
+        if self._glossary_win is None:
+            from .glossary_window import GlossaryWindow
+            self._glossary_win = GlossaryWindow(self)
+        self._glossary_win.present()
+
+    def show_documents(self):
+        if self._document_win is None:
+            from .document_window import DocumentWindow
+            self._document_win = DocumentWindow(self)
+        self._document_win.present()
+
     def show_settings(self):
         from .settings import SettingsDialog
         parent = self.get_active_window() or self._quick
@@ -250,6 +333,11 @@ class DeepLApp(Adw.Application):
     # ----- helpers
 
     def on_config_changed(self):
+        key = self.config.effective_api_key
+        if key != self._glossary_key:  # another account: it needs the glossary too
+            self._glossary_key = key
+            self.glossary.use_key(key)  # at once: the old account's glossary must not be used
+            self.sync_glossary()
         quick = self._quick
         if not quick:
             return

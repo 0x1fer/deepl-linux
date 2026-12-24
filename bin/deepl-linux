@@ -2,4 +2,5 @@
 # Launcher: runs the package from the source checkout this script lives in.
 here="$(dirname "$(readlink -f "$0")")"
 export PYTHONPATH="$here/..${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m deepl_linux "$@"
+# -P: do not import modules from the directory the command was started in.
+exec python3 -P -m deepl_linux "$@"

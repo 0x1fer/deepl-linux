@@ -45,6 +45,16 @@ class SmartTargetConfigTest(unittest.TestCase):
                 loaded = Config.load()
                 self.assertEqual((loaded.smart_target, loaded.second_lang), (True, ""))
 
+    def test_context_is_saved_loaded_and_validated(self):
+        self.assertEqual(Config().context, "")
+        Config(context="Yazılım arayüzü").save()
+        self.assertEqual(Config.load().context, "Yazılım arayüzü")
+        for bad in (5, None, ["x"], "\ud800"):
+            with self.subTest(bad=bad):
+                self.file.write_text(json.dumps({"context": bad, "target_lang": "DE"}))
+                loaded = Config.load()
+                self.assertEqual((loaded.context, loaded.target_lang), ("", "DE"))
+
     def test_automatic_second_language(self):
         self.assertEqual(Config().second_for("TR"), "EN-US")
         self.assertEqual(Config().second_for("DE"), "EN-US")

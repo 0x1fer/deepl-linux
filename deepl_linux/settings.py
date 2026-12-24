@@ -29,7 +29,8 @@ class SettingsDialog(Adw.PreferencesDialog):
         api_group.add(self.usage_row)
 
         # --- Translation
-        tr_group = Adw.PreferencesGroup(title="Çeviri")
+        tr_group = self.translation_group = Adw.PreferencesGroup(
+            title="Çeviri", description="Bağlam çeviriye yön verir; çevrilmez ve kotadan düşmez.")
         self.source_row = self._combo("Varsayılan kaynak dil", languages.SOURCE, cfg.source_lang)
         self.target_row = self._combo("Varsayılan hedef dil", languages.TARGET, cfg.target_lang)
         formality = {"default": "Varsayılan", "prefer_more": "Resmi", "prefer_less": "Samimi"}
@@ -38,8 +39,13 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.smart_row = Adw.SwitchRow(title="Metin zaten hedef dildeyse ikinci dile çevir",
                                        active=cfg.smart_target)
         self.second_row = self._combo("İkinci dil", {"": "Otomatik", **languages.TARGET}, cfg.second_lang)
+        self.context_row = Adw.EntryRow(title="Bağlam", text=cfg.context)
+        self.glossary_row = Adw.ActionRow(title="Terim sözlüğü")
+        self.glossary_button = Gtk.Button(label="Aç", valign=Gtk.Align.CENTER)
+        self.glossary_button.connect("clicked", lambda *_: app.show_glossary())
+        self.glossary_row.add_suffix(self.glossary_button)
         for row in (self.source_row, self.target_row, self.smart_row, self.second_row,
-                    self.formality_row, self.close_row):
+                    self.formality_row, self.context_row, self.glossary_row, self.close_row):
             tr_group.add(row)
 
         # --- OCR
@@ -59,8 +65,9 @@ class SettingsDialog(Adw.PreferencesDialog):
         # --- General
         gen_group = Adw.PreferencesGroup(title="Genel")
         self.history_row = Adw.SwitchRow(title="Çeviri geçmişini kaydet", active=cfg.history_enabled)
+        self._autostart = autostart_enabled()
         self.autostart_row = Adw.SwitchRow(title="Oturum açılınca arka planda başlat",
-                                           active=autostart_enabled())
+                                           active=self._autostart)
         clear = Gtk.Button(label="Geçmişi temizle", css_classes=["destructive-action"], valign=Gtk.Align.CENTER)
         clear.connect("clicked", self._on_clear_history)
         clear_row = Adw.ActionRow(title="Kayıtlı geçmiş")
@@ -138,8 +145,17 @@ class SettingsDialog(Adw.PreferencesDialog):
         cfg.smart_target = self.smart_row.get_active()
         cfg.formality = self.formality_row.codes[self.formality_row.get_selected()]
         cfg.close_on_copy = self.close_row.get_active()
+        cfg.context = self.context_row.get_text().strip()
         cfg.history_enabled = self.history_row.get_active()
         cfg.ocr_languages = [c for c, row in self.ocr_switches.items() if row.get_active()] or ["eng"]
-        cfg.save()
-        set_autostart(self.autostart_row.get_active())
-        self.app.on_config_changed()
+        try:
+            cfg.save()
+        except OSError as e:
+            self.app.notify("Ayarlar kaydedilemedi", str(e))
+        autostart = self.autostart_row.get_active()
+        if autostart != self._autostart:  # an untouched switch must not rewrite the entry
+            try:
+                set_autostart(autostart)
+            except OSError as e:
+                self.app.notify("Otomatik başlatma ayarlanamadı", str(e))
+        self.app.on_config_changed()  # the new key applies even if a file could not be written

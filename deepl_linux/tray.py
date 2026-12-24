@@ -137,7 +137,8 @@ class TrayIcon:
             invocation.return_value(GLib.Variant("(a(ia{sv}))", (props,)))
         elif method == "GetProperty":
             item_id, name = params.unpack()
-            value = self._item_props(item_id).get(name, GLib.Variant("s", ""))
+            props = self._item_props(item_id) if 0 <= item_id <= len(self.items) else {}
+            value = props.get(name, GLib.Variant("s", ""))
             invocation.return_value(GLib.Variant("(v)", (value,)))
         elif method == "Event":
             item_id, event, _data, _ts = params.unpack()

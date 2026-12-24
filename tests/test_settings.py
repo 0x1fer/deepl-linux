@@ -28,11 +28,14 @@ DISPLAY = Gdk.Display.get_default()
 @unittest.skipUnless(DISPLAY, "GTK needs a display")
 class SettingsLanguageTest(unittest.TestCase):
     def setUp(self):
+        mocks = []
         for patcher in (mock.patch.object(capture, "installed_ocr_languages", return_value=[]),
                         mock.patch.object(settings, "set_autostart"),
+                        mock.patch.object(settings, "autostart_enabled", return_value=False),
                         mock.patch.object(Config, "save")):
-            patcher.start()
+            mocks.append(patcher.start())
             self.addCleanup(patcher.stop)
+        _, self.set_autostart, _, self.save = mocks
 
     def dialog(self, **config):
         self.app = mock.Mock(config=Config(**config))
@@ -68,6 +71,42 @@ class SettingsLanguageTest(unittest.TestCase):
         self.select(dialog.second_row, "DE")
         dialog._on_closed()
         self.assertEqual((self.app.config.target_lang, self.app.config.second_lang), ("EN-US", "DE"))
+
+    def test_context_row(self):
+        dialog = self.dialog(context="hukuk metni")
+        self.assertEqual((dialog.context_row.get_title(), dialog.context_row.get_text()), ("Bağlam", "hukuk metni"))
+        for words in ("çevrilmez", "kotadan düşmez"):
+            self.assertIn(words, dialog.translation_group.get_description())
+        dialog.context_row.set_text("  yazılım arayüzü ")
+        dialog._on_closed()
+        self.assertEqual(self.app.config.context, "yazılım arayüzü")
+
+    def test_glossary_row_opens_the_glossary(self):
+        dialog = self.dialog()
+        self.assertEqual(dialog.glossary_row.get_title(), "Terim sözlüğü")
+        dialog.glossary_button.emit("clicked")
+        self.app.show_glossary.assert_called_once_with()
+
+    def test_autostart_is_written_only_if_the_switch_was_changed(self):
+        dialog = self.dialog()
+        dialog._on_closed()
+        self.set_autostart.assert_not_called()
+        dialog.autostart_row.set_active(True)
+        dialog._on_closed()
+        self.set_autostart.assert_called_once_with(True)
+
+    def test_a_write_failure_is_reported_and_the_change_still_applies(self):
+        for failing in ("set_autostart", "save"):
+            with self.subTest(failing=failing):
+                self.set_autostart.side_effect = self.save.side_effect = None
+                getattr(self, failing).side_effect = OSError("salt okunur")
+                dialog = self.dialog()
+                dialog.key_row.set_text("yeni:fx")
+                dialog.autostart_row.set_active(True)
+                dialog._on_closed()
+                self.app.on_config_changed.assert_called_once_with()
+                self.app.notify.assert_called_once()
+                self.assertIn("salt okunur", self.app.notify.call_args.args[1])
 
     def test_language_lists_are_searched_by_substring(self):
         dialog = self.dialog()

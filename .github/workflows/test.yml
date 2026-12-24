@@ -1,0 +1,51 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    env:
+      LANG: C.UTF-8
+    defaults:
+      run:
+        shell: bash # adds -o pipefail
+    steps:
+      # Before the checkout, which needs git to make a real clone.
+      - name: Install dependencies
+        run: >-
+          pacman -Syu --noconfirm --needed
+          python python-gobject gtk4 libadwaita git wl-clipboard xorg-server-xvfb xorg-xauth
+          dbus ttf-dejavu shellcheck desktop-file-utils tesseract tesseract-data-eng
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check shell scripts
+        run: shellcheck install.sh uninstall.sh bin/deepl-linux
+
+      - name: Check the desktop file
+        run: |
+          sed 's|@LAUNCHER@|/usr/bin/deepl-linux|g' data/io.github.deepl_linux.desktop.in \
+            > /tmp/io.github.deepl_linux.desktop
+          desktop-file-validate /tmp/io.github.deepl_linux.desktop
+
+      - name: Run tests
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+        run: |
+          dbus-run-session -- xvfb-run -a python -m unittest discover -s tests -v 2>&1 | tee /tmp/tests.log
+          # GTK tests skip themselves without a display: that must not pass here.
+          if grep -q "GTK needs a display" /tmp/tests.log; then
+            echo "::error::GTK tests were skipped: no display"
+            exit 1
+          fi

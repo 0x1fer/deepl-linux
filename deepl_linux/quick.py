@@ -48,12 +48,14 @@ class QuickWindow(Adw.ApplicationWindow):
         self._usage_key = app.config.effective_api_key  # the key the quota below belongs to
         self._usage: list[int] | None = None  # used and allowed characters
         self._usage_time: float | None = None  # when the quota was last asked for
-        self._billed: dict[str, int] = {}  # characters translated here, per key
         self._keep_defaults = False
+        self._replacing = False  # the source text is being set by the program
         self._temporary_langs = False  # the dropdowns show the languages of one history entry
         self._history_id: int | None = None  # entry of the current typing session
-        self._cache: OrderedDict = OrderedDict()  # (text, source, target, formality) -> Translation
+        # (text, source, target, formality, context, glossary id, glossary revision) -> Translation
+        self._cache: OrderedDict = OrderedDict()
         self._variants: dict[str, str] = {}  # preferred target per language, e.g. EN -> EN-GB
+        self._temporary_variants: dict[str, str] = {}  # the same, while a history entry is shown
 
         cfg = app.config
         self._remember_variant(cfg.target_lang)
@@ -69,11 +71,12 @@ class QuickWindow(Adw.ApplicationWindow):
         langs.append(self.target_dd)
         header.set_title_widget(langs)
 
-        menu = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Menü")
-        menu_model = _menu([("Ana pencere", "app.show-main"), ("Geçmiş", "app.history"),
-                               ("Ayarlar", "app.settings"), ("Çıkış", "app.quit")])
-        menu.set_menu_model(menu_model)
-        header.pack_end(menu)
+        self.menu = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Menü")
+        menu_model = _menu([("Ana pencere", "app.show-main"), ("Belge çevir", "app.documents"),
+                            ("Terim sözlüğü", "app.glossary"), ("Geçmiş", "app.history"),
+                            ("Ayarlar", "app.settings"), ("Çıkış", "app.quit")])
+        self.menu.set_menu_model(menu_model)
+        header.pack_end(self.menu)
 
         ocr_btn = Gtk.Button(icon_name="camera-photo-symbolic", tooltip_text="Ekrandan metin çevir")
         ocr_btn.connect("clicked", lambda *_: app.activate_action("ocr", None))
@@ -100,8 +103,13 @@ class QuickWindow(Adw.ApplicationWindow):
         status_row.append(self.status)
         status_row.append(self.quota)
 
+        self.paste_btn = Gtk.Button(label="Yerine yapıştır", tooltip_text="Ctrl+Shift+Enter",
+                                    visible=app.paste_window is not None)
+        self.paste_btn.connect("clicked", lambda *_: self.paste_translation())
+
         actions = Gtk.Box(spacing=6, halign=Gtk.Align.END)
         actions.append(open_main)
+        actions.append(self.paste_btn)
         actions.append(self.copy_btn)
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
@@ -126,6 +134,12 @@ class QuickWindow(Adw.ApplicationWindow):
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self._on_key)
         self.add_controller(keys)
+        # The text view would turn Ctrl+Enter into a new line before it reached the window.
+        # Escape stays with the controller above, so that popovers can close first.
+        accept = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        accept.connect("key-pressed", lambda c, keyval, code, state:
+                       keyval != Gdk.KEY_Escape and self._on_key(c, keyval, code, state))
+        self.add_controller(accept)
 
         self.refresh_key_banner()
 
@@ -147,13 +161,15 @@ class QuickWindow(Adw.ApplicationWindow):
     def present_with_text(self, text: str, source: str | None = None, target: str | None = None) -> None:
         self.refresh_key_banner()
         self._refresh_usage()
+        self.paste_btn.set_visible(self.app.paste_window is not None)
         # Languages picked for a single text (e.g. from history) should not become the defaults,
         # nor stay for the next text.
         cfg = self.app.config
         self._temporary_langs = False
+        self._temporary_variants.clear()
         self._select_languages(cfg.source_lang if source is None else source,
                                cfg.target_lang if target is None else target)
-        self.source_view.get_buffer().set_text(text)
+        self._set_source(text)
         # Set only now: replacing the old text empties the buffer for a moment.
         self._temporary_langs = source is not None or target is not None
         self._history_id = None
@@ -173,11 +189,23 @@ class QuickWindow(Adw.ApplicationWindow):
             self._show_usage()
             self._refresh_usage()
 
-    def copy_translation(self) -> None:
+    def _current_translation(self) -> str:
+        """The translation of the text as it is now, or "" if there is none."""
         if self._debounce_id:  # the shown translation belongs to the previous text
             self._toast("Çeviri henüz güncellenmedi, biraz bekleyin.")
+            return ""
+        return _buffer_text(self.target_view)
+
+    def paste_translation(self) -> None:
+        """Put the translation where the text came from."""
+        if self.app.paste_window is None:
             return
-        text = _buffer_text(self.target_view)
+        text = self._current_translation()
+        if text:
+            self.app.paste_translation(text)
+
+    def copy_translation(self) -> None:
+        text = self._current_translation()
         if not text:
             return
         try:
@@ -198,22 +226,25 @@ class QuickWindow(Adw.ApplicationWindow):
         if not key or (self._usage_time is not None and _now() - self._usage_time < USAGE_INTERVAL):
             return
         self._usage_time = _now()
-        billed = self._billed.get(key, 0)
+        before = self._usage[0] if self._usage else None
 
         def work():
             try:
                 usage = DeepLClient(key).usage()
             except Exception:  # the indicator is optional: keep what is shown
                 return
-            GLib.idle_add(self._usage_done, key, usage, billed)
+            GLib.idle_add(self._usage_done, key, usage, before)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _usage_done(self, key, usage, billed_before):
+    def _usage_done(self, key, usage, used_before):
         if key == self._usage_key:
             used, limit = usage
-            # The answer may not include what was translated while it was on its way.
-            self._usage = [used + self._billed.get(key, 0) - billed_before, limit]
+            # The answer may or may not include what was translated while it was on its way, so the
+            # two are not added up. Less than before the request means that a new month has begun.
+            if used_before is not None and self._usage and used >= used_before:
+                used = max(used, self._usage[0])
+            self._usage = [used, limit]
             self._show_usage()
         return False
 
@@ -248,6 +279,14 @@ class QuickWindow(Adw.ApplicationWindow):
         if "-" in target:
             self._variants[target.split("-")[0]] = target
 
+    def _set_source(self, text: str) -> None:
+        """Replace the source text; the moment of emptiness is not the user deleting it."""
+        self._replacing = True
+        try:
+            self.source_view.get_buffer().set_text(text)
+        finally:
+            self._replacing = False
+
     def _cancel_debounce(self) -> None:
         if self._debounce_id:
             GLib.source_remove(self._debounce_id)
@@ -267,8 +306,12 @@ class QuickWindow(Adw.ApplicationWindow):
         self._history_id = None
         self._detected = ""
         self.status.set_label("Çevrilecek metni yazın veya yapıştırın.")
+        if not self._replacing:  # whatever is typed next did not come from that window
+            self.app.paste_window = None
+            self.paste_btn.set_visible(False)
         if self._temporary_langs:
             self._temporary_langs = False
+            self._temporary_variants.clear()
             self._select_languages(self.app.config.source_lang, self.app.config.target_lang)
 
     # ----- events
@@ -279,7 +322,10 @@ class QuickWindow(Adw.ApplicationWindow):
             self.close()
             return True
         if ctrl and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
-            self.copy_translation()
+            if state & Gdk.ModifierType.SHIFT_MASK:
+                self.paste_translation()
+            else:
+                self.copy_translation()
             return True
         return False
 
@@ -289,7 +335,9 @@ class QuickWindow(Adw.ApplicationWindow):
         new_src = tgt.split("-")[0]
         if not self._temporary_langs:
             self._remember_variant(tgt)
-        new_tgt = self._variants.get(src) or _target_for(src)
+        elif "-" in tgt:
+            self._temporary_variants[new_src] = tgt
+        new_tgt = self._temporary_variants.get(src) or self._variants.get(src) or _target_for(src)
         if not src:
             self._toast("Diller değiştirilemiyor: kaynak dil henüz bilinmiyor.")
             return
@@ -310,7 +358,7 @@ class QuickWindow(Adw.ApplicationWindow):
             cfg.set_target(new_tgt)
             cfg.save()
         if translated:
-            self.source_view.get_buffer().set_text(translated)
+            self._set_source(translated)
         # Set only now: replacing the old text empties the buffer for a moment.
         self._temporary_langs = temporary
         self._translate_now()
@@ -372,7 +420,11 @@ class QuickWindow(Adw.ApplicationWindow):
         # Text of this session was already found to be in the target language: skip that request.
         if home and self._detected == base_lang(home) != base_lang(cfg.second_for(home)):
             tgt = cfg.second_for(home)
-        self._request(self._generation, key, (text, src, tgt, cfg.formality), home)
+        glossary = self.app.glossary
+        # Also with language detection: /v2/translate takes a glossary then (with "on_no_match":
+        # "skip") and applies it. Only document translation needs a source language.
+        request = (text, src, tgt, cfg.formality, cfg.context, glossary.request_id, glossary.revision)
+        self._request(self._generation, key, request, home)
         return False
 
     def _request(self, gen: int, key: str, request: tuple, home: str) -> None:
@@ -382,12 +434,13 @@ class QuickWindow(Adw.ApplicationWindow):
             return
         self.spinner.set_visible(True)
         self.status.set_label("Çevriliyor…")
-        text, src, tgt, formality = request
+        text, src, tgt, formality, context, glossary_id, _revision = request
+        extra = {name: value for name, value in (("context", context), ("glossary_id", glossary_id)) if value}
 
         def work():
             result = error = None
             try:
-                result = DeepLClient(key).translate(text, tgt, src or None, formality)
+                result = DeepLClient(key).translate(text, tgt, src or None, formality, **extra)
             except DeepLError as e:
                 error = str(e)
             except Exception as e:
@@ -399,11 +452,9 @@ class QuickWindow(Adw.ApplicationWindow):
     def _on_response(self, gen, key, request, home, result, error, cached=False):
         if result is not None:
             # Late answers were billed too.
-            if not cached:
-                self._billed[key] = self._billed.get(key, 0) + len(request[0])
-                if self._usage and key == self._usage_key:
-                    self._usage[0] += len(request[0])
-                    self._show_usage()
+            if not cached and self._usage and key == self._usage_key:
+                self._usage[0] += len(request[0])  # the context is not billed
+                self._show_usage()
             if gen == self._generation:
                 self._cache[request] = result
             else:  # a late answer must not replace a newer one
@@ -414,14 +465,14 @@ class QuickWindow(Adw.ApplicationWindow):
         if gen != self._generation:
             return False  # a newer request superseded this one
         if home and result is not None:
-            text, src, tgt, formality = request
+            src, tgt = request[1:3]
             self._detected = base_lang(result.detected_source_language)
             second = self.app.config.second_for(home)
             wanted = second if self._detected == base_lang(home) != base_lang(second) else home
             cfg = self.app.config  # the settings may have changed while waiting
             # One more request at most: its answer is shown as it is.
             if wanted != tgt and cfg.smart_target and cfg.effective_api_key == key:
-                self._request(gen, key, (text, src, wanted, formality), "")
+                self._request(gen, key, (request[0], src, wanted, *request[3:]), "")
                 return False
         self._show_result(request, result, error)
         return False
@@ -431,7 +482,7 @@ class QuickWindow(Adw.ApplicationWindow):
         if error:
             self.status.set_label(error)
             return
-        text, src, tgt, _formality = request
+        text, src, tgt = request[:3]
         self.target_view.get_buffer().set_text(result.text)
         detected = result.detected_source_language
         self._last_result = (result.text, detected, tgt)

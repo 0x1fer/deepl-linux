@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+# makepkg output
+/packaging/arch/deepl-linux/
+/packaging/arch/pkg/
+/packaging/arch/src/
+*.pkg.tar.*

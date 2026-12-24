@@ -24,6 +24,7 @@ class Config:
     close_on_copy: bool = True
     smart_target: bool = True      # text already in the target language goes to the second one
     second_lang: str = ""          # "" = Turkish for an English target, English otherwise
+    context: str = ""              # steers the translation; DeepL neither translates nor bills it
 
     @property
     def effective_api_key(self) -> str:
@@ -68,6 +69,7 @@ class Config:
             "close_on_copy": lambda v: isinstance(v, bool),
             "smart_target": lambda v: isinstance(v, bool),
             "second_lang": lambda v: isinstance(v, str) and (v == "" or v in languages.TARGET),
+            "context": _is_text,
         }
         clean = True
         for name, is_valid in valid.items():
@@ -92,6 +94,17 @@ class Config:
         # ASCII escapes: a lone surrogate in a pasted key could not be encoded as UTF-8.
         _write_private(tmp, json.dumps(asdict(self), indent=2).encode())
         os.replace(tmp, CONFIG_FILE)
+
+
+def _is_text(value) -> bool:
+    """A string that can be sent: a lone surrogate cannot be encoded."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def base_lang(code: str) -> str:

@@ -1,0 +1,54 @@
+# Maintainer: Ali Kemal Yavuz
+# Builds the last commit of the checkout this file is in: cd packaging/arch && makepkg -si
+pkgname=deepl-linux-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc='DeepL ile metin, seçim ve ekran görüntüsü çevirisi (resmi olmayan Linux istemcisi)'
+arch=('any')
+# The project has no licence yet.
+license=('custom:unlicensed')
+depends=('python' 'python-gobject' 'gtk4' 'libadwaita' 'wl-clipboard')
+makedepends=('git')
+optdepends=(
+  'grim: ekrandan çeviri (ekran görüntüsü)'
+  'slurp: ekrandan çeviri (alan seçimi)'
+  'tesseract: ekrandan çeviri (OCR)'
+  'tesseract-data-tur: Türkçe OCR'
+  'wtype: çeviriyi yerine yapıştırma (Hyprland)'
+  'chromium: deepl.com uygulama penceresi'
+)
+provides=('deepl-linux')
+conflicts=('deepl-linux')
+source=("deepl-linux::git+file://$startdir/../..")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/deepl-linux"
+  printf 'r%s.%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+check() {
+  cd "$srcdir/deepl-linux"
+  # The tests must not see the builder's settings. GTK tests are skipped without a display.
+  env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME -u DEEPL_AUTH_KEY \
+    HOME="$srcdir/test-home" python -m unittest discover -s tests
+}
+
+package() {
+  cd "$srcdir/deepl-linux"
+  local app="$pkgdir/usr/share/deepl-linux"
+  local icon=data/icons/hicolor/scalable/apps/deepl-linux.svg
+
+  # The application finds its launcher and icons relative to its own location.
+  install -Dm755 -t "$app/bin" bin/deepl-linux
+  install -Dm644 -t "$app/deepl_linux" deepl_linux/*.py
+  install -Dm644 -t "$app/data" data/io.github.deepl_linux.desktop.in
+  install -Dm644 -t "$app/data/icons/hicolor/scalable/apps" "$icon"
+
+  install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/scalable/apps" "$icon"
+  install -d "$pkgdir/usr/bin" "$pkgdir/usr/share/applications"
+  # Relative, so that it also resolves inside $pkgdir.
+  ln -s ../share/deepl-linux/bin/deepl-linux "$pkgdir/usr/bin/deepl-linux"
+  sed 's|@LAUNCHER@|/usr/bin/deepl-linux|g' data/io.github.deepl_linux.desktop.in \
+    >"$pkgdir/usr/share/applications/io.github.deepl_linux.desktop"
+}

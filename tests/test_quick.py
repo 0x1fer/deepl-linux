@@ -16,6 +16,7 @@ import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 from unittest import mock  # noqa: E402
 
 import gi  # noqa: E402
@@ -114,6 +115,10 @@ class GtkTest(unittest.TestCase):
         self.app.config = Config(api_key="test:fx")
         self.records = []
         self.app.record_history = self.record_history
+        self.app.glossary = SimpleNamespace(request_id="", revision=0)
+        self.app.paste_window = None
+        self.pasted = []
+        self.app.paste_translation = self.pasted.append
 
     def record_history(self, source, target, sl, tl, replace_id=None):
         rid = replace_id or len(self.records) + 1
@@ -600,26 +605,194 @@ class QuickTest(GtkTest):
         self.show_quota(896, 1000)
         self.assertEqual((self.window.quota.get_label(), self.quota_classes()), ("Kota: %89", set()))
 
-    def test_characters_translated_during_the_first_quota_request_are_kept(self):
+    def test_first_quota_answer_is_taken_as_it_is(self):
         self.addCleanup(self.server.usage_gate.set)
         self.server.usage_gate.clear()
         self.server.usage = (1000, 500000)
         self.present("hello")
         self.server.usage_gate.set()
         self.wait_for(lambda: self.window._usage is not None)
-        self.assertEqual(self.window._usage, [1005, 500000])
+        self.assertEqual(self.window._usage, [1000, 500000])
 
-    def test_characters_translated_during_a_later_quota_request_are_kept(self):
+    def quota_after_translating_during_a_request(self, server_used):
+        """The local value is 1006; "hello" is translated while usage() is on its way."""
         self.addCleanup(self.server.usage_gate.set)
         self.show_quota(1000, 500000)
-        self.present("before")  # counted before the next request: not added to its answer
+        self.present("before")
         self.server.usage_gate.clear()
-        self.server.usage = (2000, 500000)
+        self.server.usage = (server_used, 500000)
         with mock.patch.object(quick, "USAGE_INTERVAL", 0):
             self.present("hello")
-        self.server.usage_gate.set()
-        self.wait_for(lambda: self.window._usage[0] >= 2000)
-        self.assertEqual(self.window._usage, [2005, 500000])
+        self.assertEqual(self.window._usage, [1011, 500000])
+        answered = []
+        with mock.patch.object(self.window, "_show_usage", lambda: answered.append(1)):
+            self.server.usage_gate.set()
+            self.wait_for(lambda: answered)
+        return self.window._usage[0]
+
+    def test_translation_during_a_quota_request_is_not_counted_twice(self):
+        self.assertEqual(self.quota_after_translating_during_a_request(1011), 1011)
+
+    def test_larger_server_quota_wins(self):
+        self.assertEqual(self.quota_after_translating_during_a_request(2000), 2000)
+
+    def test_local_count_wins_over_a_server_quota_that_lags(self):
+        self.assertEqual(self.quota_after_translating_during_a_request(1006), 1011)
+
+    def test_smaller_server_quota_means_a_new_month(self):
+        self.assertEqual(self.quota_after_translating_during_a_request(3), 3)
+
+    # ----- paste in place
+
+    def press_paste(self):
+        return self.window._on_key(None, Gdk.KEY_Return, 0,
+                                   Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
+
+    def test_paste_is_offered_only_with_a_paste_window(self):
+        self.present("one")
+        self.assertEqual(self.window.paste_btn.get_label(), "Yerine yapıştır")
+        self.assertFalse(self.window.paste_btn.get_visible())
+        with mock.patch.object(capture, "copy_to_clipboard") as copy:
+            self.press_paste()
+        copy.assert_not_called()
+        self.assertEqual(self.pasted, [])
+        self.app.paste_window = {"address": "0x1"}
+        self.present("one")
+        self.assertTrue(self.window.paste_btn.get_visible())
+        self.app.paste_window = None
+        self.present("one")
+        self.assertFalse(self.window.paste_btn.get_visible())
+
+    def test_paste_by_button_and_shortcut(self):
+        self.app.paste_window = {"address": "0x1"}
+        self.present("one")
+        with mock.patch.object(capture, "copy_to_clipboard") as copy:
+            self.window.paste_btn.emit("clicked")
+            self.assertTrue(self.press_paste())
+        copy.assert_not_called()
+        self.assertEqual(self.pasted, ["[TR] one", "[TR] one"])
+
+    def test_outdated_or_missing_translation_is_not_pasted(self):
+        self.app.paste_window = {"address": "0x1"}
+        self.present("one")
+        self.type_without_waiting(" two")
+        self.window.paste_btn.emit("clicked")
+        self.press_paste()
+        self.assertEqual((self.pasted, len(self.toasts)), ([], 2))
+        self.settle()
+        self.server.gate.clear()
+        self.window.source_view.get_buffer().set_text("three")
+        pump(0.15)  # the request is on its way
+        self.window.paste_btn.emit("clicked")
+        self.press_paste()
+        self.assertEqual(self.pasted, [])
+
+    def assert_paste_forgotten(self):
+        self.assertIsNone(self.app.paste_window)
+        self.assertFalse(self.window.paste_btn.get_visible())
+
+    def test_deleting_all_the_text_forgets_the_paste_window(self):
+        self.app.paste_window = {"address": "0x1"}
+        self.present("one")
+        self.type("")
+        self.assert_paste_forgotten()
+        self.type("typed by hand")
+        self.press_paste()
+        self.assert_paste_forgotten()
+        self.assertEqual(self.pasted, [])
+
+    def test_an_empty_text_has_no_paste_window(self):
+        for before in ("", "one"):
+            with self.subTest(before=before):
+                self.present(before)
+                self.app.paste_window = {"address": "0x1"}
+                self.present("")
+                self.assert_paste_forgotten()
+
+    def test_replacing_the_text_keeps_the_paste_window(self):
+        self.present("old")
+        self.app.paste_window = {"address": "0x1"}
+        self.present("one")  # the buffer is empty for a moment
+        self.window.source_dd.select("EN")
+        self.settle()
+        self.swap()
+        self.assertEqual(self.app.paste_window, {"address": "0x1"})
+        self.assertTrue(self.window.paste_btn.get_visible())
+
+    # ----- context and glossary
+
+    def fake_translate(self):
+        calls = []
+
+        def translate(_client, text, target, source=None, formality=None, context="", glossary_id=""):
+            calls.append((source, context, glossary_id))
+            return Translation(f"[{target}] {text}", source or "EN")
+
+        patcher = mock.patch.object(quick.DeepLClient, "translate", translate)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_context_and_glossary_are_sent(self):
+        calls = self.fake_translate()
+        self.app.config.context, self.app.config.source_lang = "arayüz", "EN"
+        self.window.source_dd.select("EN")
+        self.app.glossary.request_id = "g1"
+        self.present("one")
+        self.assertEqual(calls, [("EN", "arayüz", "g1")])
+
+    def test_glossary_is_sent_with_language_detection_too(self):
+        calls = self.fake_translate()
+        self.app.glossary.request_id = "g1"
+        self.present("one")
+        self.assertEqual(calls, [(None, "", "g1")])
+
+    def test_cache_depends_on_context_and_glossary(self):
+        calls = self.fake_translate()
+        self.app.config.source_lang = "EN"
+        self.present("one")
+        for change in (lambda: setattr(self.app.config, "context", "arayüz"),
+                       lambda: setattr(self.app.glossary, "request_id", "g1"),
+                       lambda: setattr(self.app.glossary, "revision", 1)):
+            change()
+            self.present("one")
+            self.present("one")
+        self.assertEqual(len(calls), 4)
+
+    def test_context_is_not_counted_in_the_quota(self):
+        self.fake_translate()
+        self.show_quota(1000, 500000)
+        self.app.config.context = "a long context"
+        self.present("hello")
+        self.assertEqual(self.window._usage, [1005, 500000])
+
+    def test_menu_offers_documents_and_glossary(self):
+        model = self.window.menu.get_menu_model()
+        items = {model.get_item_attribute_value(i, "label", None).get_string():
+                 model.get_item_attribute_value(i, "action", None).get_string()
+                 for i in range(model.get_n_items())}
+        self.assertEqual((items["Belge çevir"], items["Terim sözlüğü"]), ("app.documents", "app.glossary"))
+
+    # ----- regional variant of a history entry
+
+    def test_double_swap_of_a_history_entry_keeps_its_variant(self):
+        self.present("hallo", source="DE", target="EN-GB")
+        with mock.patch.object(Config, "save") as save:
+            self.swap()
+            self.swap()
+        save.assert_not_called()
+        self.assertEqual(self.langs(), ("DE", "EN-GB"))
+        self.assertEqual(self.app.config.target_lang, "TR")
+        self.assertNotIn("EN", self.window._variants)
+
+    def test_history_variant_does_not_reach_the_next_text(self):
+        for leave in (lambda: self.present("next"), lambda: (self.type(""), self.type("next"))):
+            self.present("hallo", source="DE", target="EN-GB")
+            self.swap()
+            leave()
+            self.present("x", source="EN", target="DE")
+            self.swap()
+            self.assertEqual(self.langs(), ("DE", "EN-US"))
 
     # ----- answers arriving after the text or the settings changed
 

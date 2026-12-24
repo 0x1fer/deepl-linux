@@ -7,17 +7,31 @@ os.environ["XDG_CONFIG_HOME"] = os.path.join(_TMP.name, "config")
 os.environ["XDG_DATA_HOME"] = os.path.join(_TMP.name, "data")
 os.environ["XDG_CACHE_HOME"] = os.path.join(_TMP.name, "cache")
 
+import contextlib  # noqa: E402
+import io  # noqa: E402
 import subprocess  # noqa: E402
+import sys  # noqa: E402
 import threading  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from unittest import mock  # noqa: E402
 
+from deepl_linux import __version__  # noqa: E402
 from deepl_linux import app as app_mod  # noqa: E402
-from deepl_linux import capture, languages, main_window  # noqa: E402
-from deepl_linux.config import Config  # noqa: E402
+from deepl_linux import capture, languages, main_window, paste  # noqa: E402
+from deepl_linux.api import DeepLError  # noqa: E402
+from deepl_linux.config import APP_ID, Config  # noqa: E402
 from deepl_linux.quick import QuickWindow  # noqa: E402
+
+TERMINAL = {"address": "0xab", "class": "kitty"}
+
+
+def setUpModule():
+    # Never ask the real compositor, whichever test starts a selection.
+    patcher = mock.patch.object(paste, "active_window", return_value=None)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class FakeWindow:
@@ -41,7 +55,9 @@ class FakeApp:
         self.notes = []
         self._ocr_running = False
         self._selection_generation = 0
-        self._quick = None
+        self._quick = self._glossary_win = self._document_win = None
+        self._glossary_key = self.config.effective_api_key
+        self.paste_window = None
 
     def __getattr__(self, name):
         return getattr(app_mod.DeepLApp, name).__get__(self)
@@ -49,8 +65,9 @@ class FakeApp:
     def get_windows(self):
         return self.windows
 
-    def show_quick(self, text="", source=None, target=None):
+    def show_quick(self, text="", source=None, target=None, paste_window=None):
         self.shown.append(text)
+        self.paste_window = paste_window
 
     def show_main(self):
         self.shown.append("<main>")
@@ -302,6 +319,238 @@ class ClipboardTest(unittest.TestCase):
                     mock.patch.object(capture.subprocess, "run", **failure):
                 with self.assertRaises(capture.CaptureError):
                     capture.copy_to_clipboard("x")
+
+
+class PasteWindowTest(unittest.TestCase):
+    def select(self, window):
+        app = FakeApp()
+        order = []
+
+        def active_window():
+            order.append("window")
+            return window
+
+        with synchronous(), mock.patch.object(paste, "active_window", active_window), \
+                mock.patch.object(capture, "selected_text", lambda: order.append("text") or "hi"):
+            app.translate_selection()
+        self.assertEqual(order, ["window", "text"])
+        return app
+
+    def test_remembers_the_window_the_selection_came_from(self):
+        self.assertEqual(self.select(TERMINAL).paste_window, TERMINAL)
+
+    def test_an_empty_selection_has_no_target_window(self):
+        app = FakeApp()
+        app._selection_done(0, "", None, TERMINAL)
+        self.assertEqual((app.shown, app.paste_window), ([""], None))
+
+    def test_our_own_window_is_not_a_target(self):
+        self.assertIsNone(self.select({"address": "0x1", "class": APP_ID}).paste_window)
+
+    def test_set_before_the_window_translates_and_cleared_on_other_paths(self):
+        app = FakeApp()
+        seen = []
+        app._quick = SimpleNamespace(present_with_text=lambda *_: seen.append(app.paste_window))
+        app_mod.DeepLApp.show_quick(app, "a", paste_window=TERMINAL)
+        app_mod.DeepLApp.show_quick(app, "b")  # --text, OCR, tray, history...
+        self.assertEqual(seen, [TERMINAL, None])
+
+    def test_failing_lookup_does_not_stop_the_translation(self):
+        app = FakeApp()
+        with synchronous(), mock.patch.object(paste, "active_window", side_effect=RuntimeError("x")), \
+                mock.patch.object(capture, "selected_text", return_value="hi"):
+            app.translate_selection()
+        self.assertEqual((app.shown, app.paste_window), (["hi"], None))
+
+
+class PasteTranslationTest(unittest.TestCase):
+    def paste(self, window=TERMINAL, copy=None, into=None):
+        app = FakeApp()
+        app.paste_window = window
+        app._quick = FakeWindow()
+        steps = []
+
+        def copy_to_clipboard(text):
+            steps.append(("copy", text))
+            if copy:
+                raise copy
+
+        def paste_into(target):
+            steps.append(("paste", target, app._quick.visible))
+            if into:
+                raise into
+
+        with synchronous(), mock.patch.object(capture, "copy_to_clipboard", copy_to_clipboard), \
+                mock.patch.object(paste, "paste_into", paste_into):
+            app.paste_translation("merhaba")
+        return app, steps
+
+    def test_copies_hides_and_pastes(self):
+        app, steps = self.paste()
+        self.assertEqual(steps, [("copy", "merhaba"), ("paste", TERMINAL, False)])
+        self.assertEqual(app.notes, [])
+
+    def test_failure_is_notified_and_the_text_stays_on_the_clipboard(self):
+        for error in (paste.PasteError("Hedef pencereye odaklanılamadı."), RuntimeError("boom")):
+            with self.subTest(error=error):
+                app, _ = self.paste(into=error)
+                self.assertIn(str(error), app.notes[0][1])
+                self.assertIn("Çeviri panoda", app.notes[0][1])
+
+    def test_without_a_target_window_nothing_is_hidden_or_typed(self):
+        app, steps = self.paste(window=None)
+        self.assertEqual(steps, [("copy", "merhaba")])
+        self.assertTrue(app._quick.visible)
+        self.assertIn("Çeviri panoda", app.notes[0][1])
+
+    def test_clipboard_failure(self):
+        app, steps = self.paste(copy=capture.CaptureError("wl-copy yok"))
+        self.assertEqual(steps, [("copy", "merhaba")])
+        self.assertTrue(app._quick.visible)
+        self.assertEqual(app.notes[0][1], "wl-copy yok")
+
+
+class GlossarySyncTest(unittest.TestCase):
+    def make(self, key="k:fx", error=None):
+        app = FakeApp()
+        app.config.api_key = key
+        keys = []
+
+        def sync(client):
+            keys.append(client.auth_key)
+            if error:
+                raise error
+
+        app.glossary = SimpleNamespace(sync=sync, pending=True, terms=[],
+                                       use_key=lambda key: keys.append(f"use {key}"))
+        return app, keys
+
+    def run_with(self, call):
+        with synchronous(), mock.patch.dict(os.environ, DEEPL_AUTH_KEY=""):
+            call()
+
+    def test_syncs_with_the_current_key(self):
+        app, keys = self.make()
+        self.run_with(app.sync_glossary)
+        self.assertEqual(keys, ["k:fx"])
+
+    def test_without_a_key_nothing_happens(self):
+        app, keys = self.make(key="")
+        self.run_with(app.sync_glossary)
+        self.assertEqual(keys, [])
+
+    def test_failure_is_only_logged(self):
+        app, _ = self.make(error=DeepLError("kota", 456))
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            self.run_with(app.sync_glossary)
+        self.assertIn("kota", log.getvalue())
+        self.assertEqual(app.notes, [])
+
+    def test_a_new_key_syncs_once(self):
+        app, keys = self.make(key="old:fx")
+        app._glossary_key = "old:fx"
+        self.run_with(app.on_config_changed)
+        app.config.api_key = "new:fx"
+        self.run_with(app.on_config_changed)
+        self.run_with(app.on_config_changed)
+        self.assertEqual(keys, ["use new:fx", "new:fx"])  # switched before anything is sent
+
+    def test_a_removed_key_stops_the_old_account_being_used(self):
+        app, keys = self.make(key="")
+        app._glossary_key = "old:fx"
+        self.run_with(app.on_config_changed)
+        self.assertEqual(keys, ["use "])
+
+
+class StartupTest(unittest.TestCase):
+    def start(self, pending, terms=()):
+        app = FakeApp()
+        actions, timers, synced, tray = {}, [], [], {}
+        app.hold = lambda: None
+        app.add_action = lambda action: actions.update({action.get_name(): action})
+        app.set_accels_for_action = lambda *_: None
+        app.get_dbus_connection = lambda: None
+        app.refresh_languages = lambda: synced.append("languages")
+        app.sync_glossary = lambda: synced.append("glossary")
+        app.show_glossary = lambda: synced.append("show glossary")
+        app.show_documents = lambda: synced.append("show documents")
+        app.glossary = SimpleNamespace(pending=pending, terms=list(terms),
+                                       use_key=lambda key: synced.append("use key"))
+        fake_tray = SimpleNamespace(TrayIcon=lambda *a, items, **kw: tray.update(items))
+        glib = SimpleNamespace(timeout_add_seconds=lambda seconds, f: timers.append((seconds, f)))
+        with mock.patch.object(app_mod.Adw.Application, "do_startup"), \
+                mock.patch.multiple(app_mod, Gtk=mock.MagicMock(), Gdk=mock.MagicMock(), GLib=glib), \
+                mock.patch.dict(sys.modules, {"deepl_linux.tray": fake_tray}):
+            app_mod.DeepLApp.do_startup(app)
+        return app, actions, timers, synced, tray
+
+    def test_new_windows_have_actions_and_tray_items(self):
+        _app, actions, _timers, synced, tray = self.start(pending=False)
+        synced.clear()
+        actions["glossary"].activate(None)
+        actions["documents"].activate(None)
+        tray["Terim sözlüğü"]()
+        tray["Belge çevir"]()
+        self.assertEqual(synced, ["show glossary", "show documents"] * 2)
+
+    def test_languages_are_checked_daily_while_running(self):
+        _app, _actions, timers, synced, _tray = self.start(pending=False)
+        self.assertEqual([seconds for seconds, _ in timers], [24 * 3600])
+        synced.clear()
+        self.assertTrue(timers[0][1]())  # True: keep the timer
+        self.assertEqual(synced, ["languages"])
+
+    def test_pending_glossary_is_sent_at_startup(self):
+        self.assertIn("glossary", self.start(pending=True)[3])
+        self.assertIn("glossary", self.start(pending=False, terms=["a term"])[3])  # maybe a new key
+        self.assertNotIn("glossary", self.start(pending=False)[3])
+
+    def test_the_account_is_chosen_before_the_first_sync(self):
+        synced = self.start(pending=True)[3]
+        self.assertLess(synced.index("use key"), synced.index("glossary"))
+        self.assertIn("use key", self.start(pending=False)[3])
+
+
+class NewWindowTest(unittest.TestCase):
+    def test_created_once_and_presented(self):
+        for method, module, name in (("show_glossary", "glossary_window", "GlossaryWindow"),
+                                     ("show_documents", "document_window", "DocumentWindow")):
+            with self.subTest(method=method):
+                app, made, presented = FakeApp(), [], []
+
+                def window(owner):
+                    made.append(owner)
+                    return SimpleNamespace(present=lambda: presented.append(1))
+
+                fake = SimpleNamespace(**{name: window})
+                with mock.patch.dict(sys.modules, {f"deepl_linux.{module}": fake}):
+                    getattr(app, method)()
+                    getattr(app, method)()
+                self.assertEqual((made, len(presented)), ([app], 2))
+
+
+class CommandLineTest(unittest.TestCase):
+    def real_app(self):
+        app = app_mod.DeepLApp()
+        self.addCleanup(app.history.db.close)
+        return app
+
+    def test_version_is_printed_without_contacting_a_running_copy(self):
+        app = self.real_app()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(app.run(["deepl-linux", "--version"]), 0)
+        self.assertEqual(out.getvalue(), f"deepl-linux {__version__}\n")
+        self.assertFalse(app.get_is_registered())
+
+    def test_links_arrive_as_arguments(self):
+        app = self.real_app()
+        self.assertFalse(app.get_flags() & app_mod.Gio.ApplicationFlags.HANDLES_OPEN)
+        fake = FakeApp()
+        options = SimpleNamespace(end=lambda: SimpleNamespace(unpack=dict))
+        cmdline = SimpleNamespace(get_options_dict=lambda: options,
+                                  get_arguments=lambda: ["deepl-linux", "deepl://translate?text=hi"])
+        app_mod.DeepLApp.do_command_line(fake, cmdline)
+        self.assertEqual(fake.shown, ["hi"])
 
 
 class HandleUriTest(unittest.TestCase):
