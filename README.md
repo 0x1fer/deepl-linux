@@ -37,7 +37,7 @@ sonunda listelenir. Kaldırmak için `./uninstall.sh`.
 
 Gerekenler: `python-gobject`, `gtk4`, `libadwaita`, `wl-clipboard`. İsteğe bağlı: `grim`,
 `slurp`, `tesseract` (+ `tesseract-data-tur` vb.) ekrandan çeviri için, `wtype` yerine
-yapıştırmak için, `chromium` deepl.com penceresi için.
+yapıştırmak için, `gtk4-layer-shell` seçim simgesi için, `chromium` deepl.com penceresi için.
 
 ### Arch paketi
 
@@ -80,6 +80,18 @@ Hızlı çeviri ve belge çevirisi için bir DeepL API anahtarı gerekir. Ücret
 
 Hızlı çeviri penceresinde: Ctrl+Enter çeviriyi kopyalar, Ctrl+Shift+Enter yerine yapıştırır,
 Esc kapatır. "Belge çevir" ve "Terim sözlüğü" pencere menüsünden ve tepsi simgesinden açılır.
+
+### Seçim simgesi
+
+Başka bir uygulamada metin seçince farenin yanında küçük bir DeepL simgesi çıkar; simgeye
+basınca seçili metin hızlı çeviri penceresinde çevrilir. Simgeye basana kadar metin DeepL'e
+gönderilmez. Simge birkaç saniye sonra ya da fare uzaklaşınca kaybolur. Hyprland ve
+`gtk4-layer-shell` gerekir; uygulama arka planda çalışıyor olmalıdır.
+
+Kapatmak için: Ayarlar → Çeviri → "Metin seçilince çeviri simgesi göster".
+
+Sınırlar: simge metnin değil farenin yanında çıkar (klavyeyle seçimde de). Seçimini
+sisteme bildirmeyen uygulamalarda çıkmaz.
 
 ### Akıllı hedef dil
 

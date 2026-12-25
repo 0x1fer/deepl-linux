@@ -101,6 +101,9 @@ need grim grim
 need slurp slurp
 need tesseract "tesseract, tesseract-data-tur"
 need wtype wtype
+# A library, not a command: ask the loader (for the selection icon).
+python3 -P -c 'import ctypes; ctypes.CDLL("libgtk4-layer-shell.so.0")' 2>/dev/null ||
+  missing+=("gtk4-layer-shell (paket: gtk4-layer-shell)")
 # The same browsers as in deepl_linux/main_window.py.
 browser=
 for name in chromium google-chrome-stable google-chrome brave microsoft-edge-stable vivaldi; do

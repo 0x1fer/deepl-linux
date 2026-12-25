@@ -12,7 +12,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import __version__, capture, languages, main_window, paste  # noqa: E402
+from . import __version__, capture, languages, main_window, paste, selection_icon  # noqa: E402
 from .api import DeepLClient  # noqa: E402
 from .config import APP_ID, Config  # noqa: E402
 from .glossary import Glossary  # noqa: E402
@@ -47,6 +47,7 @@ class DeepLApp(Adw.Application):
         self._tray = None
         self._ocr_running = False
         self._selection_generation = 0
+        self._selection_icon = None
 
         options = [
             ("quick", "q", "Seçili metni hızlı çeviri penceresinde çevir"),
@@ -121,6 +122,29 @@ class DeepLApp(Adw.Application):
         # With nothing pending this stays off the network, but notices a key changed meanwhile.
         if self.glossary.pending or self.glossary.terms:
             self.sync_glossary()
+        self._update_selection_icon()
+
+    def _update_selection_icon(self):
+        """Start or stop the icon next to selected text, as configured. It is optional: never fail."""
+        try:
+            if not self.config.selection_icon:
+                if self._selection_icon:
+                    self._selection_icon.stop()
+                return
+            if self._selection_icon is None:
+                if not selection_icon.available():
+                    return
+                self._selection_icon = selection_icon.SelectionIcon(self)
+            self._selection_icon.start()
+        except Exception as e:
+            print(f"Seçim simgesi başlatılamadı: {e}", file=sys.stderr)
+
+    def _dismiss_selection_icon(self):
+        try:
+            if self._selection_icon:
+                self._selection_icon.dismiss()
+        except Exception as e:  # must not stop a translation
+            print(f"Seçim simgesi gizlenemedi: {e}", file=sys.stderr)
 
     def refresh_languages(self):
         """Update the cached language list without delaying startup."""
@@ -147,6 +171,11 @@ class DeepLApp(Adw.Application):
     def do_shutdown(self):
         if self._tray:
             self._tray.close()
+        try:
+            if self._selection_icon:
+                self._selection_icon.stop()
+        except Exception as e:
+            print(f"Seçim simgesi kapatılamadı: {e}", file=sys.stderr)
         Adw.Application.do_shutdown(self)
 
     def do_activate(self):
@@ -184,6 +213,7 @@ class DeepLApp(Adw.Application):
     # ----- features
 
     def translate_selection(self):
+        self._dismiss_selection_icon()
         self._selection_generation += 1
         gen = self._selection_generation
 
@@ -235,6 +265,7 @@ class DeepLApp(Adw.Application):
         threading.Thread(target=work, daemon=True).start()
 
     def translate_screen_region(self):
+        self._dismiss_selection_icon()
         if self._ocr_running:
             return
         self._ocr_running = True
@@ -294,6 +325,7 @@ class DeepLApp(Adw.Application):
 
     def show_quick(self, text: str = "", source: str | None = None, target: str | None = None,
                    paste_window: dict | None = None):
+        self._dismiss_selection_icon()
         self._selection_generation += 1  # a selection still being read must not replace this text
         self.paste_window = paste_window  # set before the window asks for the translation
         if self._quick is None:
@@ -333,6 +365,7 @@ class DeepLApp(Adw.Application):
     # ----- helpers
 
     def on_config_changed(self):
+        self._update_selection_icon()
         key = self.config.effective_api_key
         if key != self._glossary_key:  # another account: it needs the glossary too
             self._glossary_key = key

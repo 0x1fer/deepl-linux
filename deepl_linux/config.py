@@ -25,6 +25,7 @@ class Config:
     smart_target: bool = True      # text already in the target language goes to the second one
     second_lang: str = ""          # "" = Turkish for an English target, English otherwise
     context: str = ""              # steers the translation; DeepL neither translates nor bills it
+    selection_icon: bool = True    # offer an icon next to text selected elsewhere
 
     @property
     def effective_api_key(self) -> str:
@@ -70,6 +71,7 @@ class Config:
             "smart_target": lambda v: isinstance(v, bool),
             "second_lang": lambda v: isinstance(v, str) and (v == "" or v in languages.TARGET),
             "context": _is_text,
+            "selection_icon": lambda v: isinstance(v, bool),
         }
         clean = True
         for name, is_valid in valid.items():

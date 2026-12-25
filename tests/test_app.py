@@ -19,7 +19,7 @@ from unittest import mock  # noqa: E402
 
 from deepl_linux import __version__  # noqa: E402
 from deepl_linux import app as app_mod  # noqa: E402
-from deepl_linux import capture, languages, main_window, paste  # noqa: E402
+from deepl_linux import capture, languages, main_window, paste, selection_icon  # noqa: E402
 from deepl_linux.api import DeepLError  # noqa: E402
 from deepl_linux.config import APP_ID, Config  # noqa: E402
 from deepl_linux.quick import QuickWindow  # noqa: E402
@@ -29,9 +29,11 @@ TERMINAL = {"address": "0xab", "class": "kitty"}
 
 def setUpModule():
     # Never ask the real compositor, whichever test starts a selection.
-    patcher = mock.patch.object(paste, "active_window", return_value=None)
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
+    # Nor may the real selection of whoever runs the tests be watched.
+    for patcher in (mock.patch.object(paste, "active_window", return_value=None),
+                    mock.patch.object(selection_icon, "available", return_value=False)):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 class FakeWindow:
@@ -56,6 +58,7 @@ class FakeApp:
         self._ocr_running = False
         self._selection_generation = 0
         self._quick = self._glossary_win = self._document_win = None
+        self._selection_icon = None
         self._glossary_key = self.config.effective_api_key
         self.paste_window = None
 
@@ -509,6 +512,91 @@ class StartupTest(unittest.TestCase):
         synced = self.start(pending=True)[3]
         self.assertLess(synced.index("use key"), synced.index("glossary"))
         self.assertIn("use key", self.start(pending=False)[3])
+
+
+class FakeIcon:
+    def __init__(self, app=None, error=None):
+        self.app, self.error, self.calls = app, error, []
+
+    def _call(self, name):
+        self.calls.append(name)
+        if self.error:
+            raise self.error
+
+    def start(self):
+        self._call("start")
+
+    def stop(self):
+        self._call("stop")
+
+    def dismiss(self):
+        self._call("dismiss")
+
+
+class SelectionIconAppTest(unittest.TestCase):
+    def usable(self, value=True, icon=FakeIcon):
+        return mock.patch.multiple(selection_icon, available=lambda: value, SelectionIcon=icon)
+
+    def test_started_stopped_and_started_again_with_the_setting(self):
+        app = FakeApp()
+        with self.usable():
+            app.on_config_changed()  # no quick window yet: the icon is still handled
+            app.config.selection_icon = False
+            app.on_config_changed()
+            app.config.selection_icon = True
+            app.on_config_changed()
+        self.assertIs(app._selection_icon.app, app)
+        self.assertEqual(app._selection_icon.calls, ["start", "stop", "start"])
+
+    def test_not_created_when_switched_off_or_unusable(self):
+        for enabled, usable in ((False, True), (True, False)):
+            with self.subTest(enabled=enabled, usable=usable):
+                app = FakeApp()
+                app.config.selection_icon = enabled
+                with self.usable(usable):
+                    app._update_selection_icon()
+                self.assertIsNone(app._selection_icon)
+
+    def test_startup_starts_it(self):
+        with self.usable():
+            app = StartupTest.start(self, pending=False)[0]
+        self.assertEqual(app._selection_icon.calls, ["start"])
+
+    def test_a_failing_icon_stops_neither_startup_nor_translation(self):
+        def broken(app):
+            raise RuntimeError("bozuk")
+
+        with self.usable(icon=broken), contextlib.redirect_stderr(io.StringIO()) as log:
+            app = StartupTest.start(self, pending=True)[0]
+        self.assertIn("bozuk", log.getvalue())
+
+        app._selection_icon = FakeIcon(error=RuntimeError("bozuk"))
+        with contextlib.redirect_stderr(io.StringIO()), synchronous(), \
+                mock.patch.object(capture, "selected_text", return_value="hi"):
+            app.translate_selection()
+            app._update_selection_icon()
+        self.assertEqual(app.shown, ["hi"])
+
+    def test_every_translation_path_hides_the_icon_first(self):
+        app = FakeApp()
+        app._quick = SimpleNamespace(present_with_text=lambda *_: None)
+        app._selection_icon = icon = FakeIcon()
+        app_mod.DeepLApp.show_quick(app, "a")
+        self.assertEqual(icon.calls, ["dismiss"])
+        with mock.patch.object(app_mod, "threading", mock.Mock()):
+            app.translate_selection()
+        self.assertEqual(icon.calls, ["dismiss"] * 2)
+        with mock.patch.object(app_mod, "GLib", mock.Mock()):
+            app.translate_screen_region()
+        self.assertEqual(icon.calls, ["dismiss"] * 3)
+
+    def test_shutdown_stops_it(self):
+        app = app_mod.DeepLApp()
+        self.addCleanup(app.history.db.close)
+        app._selection_icon = icon = FakeIcon()
+        with mock.patch.object(app_mod.Adw.Application, "do_shutdown"):
+            app.do_shutdown()
+        self.assertEqual(icon.calls, ["stop"])
 
 
 class NewWindowTest(unittest.TestCase):

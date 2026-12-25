@@ -55,6 +55,15 @@ class SmartTargetConfigTest(unittest.TestCase):
                 loaded = Config.load()
                 self.assertEqual((loaded.context, loaded.target_lang), ("", "DE"))
 
+    def test_selection_icon_is_saved_loaded_and_validated(self):
+        self.assertTrue(Config().selection_icon)
+        Config(selection_icon=False).save()
+        self.assertFalse(Config.load().selection_icon)
+        for bad in ("no", 0, None):
+            with self.subTest(bad=bad):
+                self.file.write_text(json.dumps({"selection_icon": bad}))
+                self.assertTrue(Config.load().selection_icon)
+
     def test_automatic_second_language(self):
         self.assertEqual(Config().second_for("TR"), "EN-US")
         self.assertEqual(Config().second_for("DE"), "EN-US")

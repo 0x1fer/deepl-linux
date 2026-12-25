@@ -158,7 +158,7 @@ class InstallTest(TempTest):
         self.log = self.tmp / "calls.log"
         for tool in TOOLS:
             (self.bin / tool).symlink_to(shutil.which(tool))
-        (self.bin / "python3").symlink_to(os.path.realpath(sys.executable))
+        self.fake_python(layer_shell=1)
         for tool in ("xdg-mime", "update-desktop-database", "gtk-update-icon-cache", "systemctl"):
             self.fake(tool)
         self.data = self.home / ".local/share"
@@ -171,6 +171,14 @@ class InstallTest(TempTest):
         path = self.bin / name
         path.unlink(missing_ok=True)
         path.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit {status}\n')
+        path.chmod(0o755)
+
+    def fake_python(self, layer_shell: int) -> None:
+        """The real python3, except that loading gtk4-layer-shell exits with this status."""
+        path = self.bin / "python3"
+        path.unlink(missing_ok=True)
+        path.write_text(f'#!/bin/sh\ncase "$*" in *libgtk4-layer-shell*) exit {layer_shell};; esac\n'
+                        f'exec {shlex.quote(os.path.realpath(sys.executable))} "$@"\n')
         path.chmod(0o755)
 
     def run_script(self, name: str, *args: str) -> subprocess.CompletedProcess:
@@ -225,12 +233,13 @@ class InstallTest(TempTest):
 
     def test_missing_tools_are_listed_and_do_not_stop_it(self):
         result = self.install()
-        for tool in ("wl-copy", "grim", "slurp", "tesseract", "wtype", "chromium"):
+        for tool in ("wl-copy", "grim", "slurp", "tesseract", "wtype", "gtk4-layer-shell", "chromium"):
             self.assertRegex(result.stderr, rf"- {tool} \(")
 
     def test_present_tools_are_not_listed(self):
         for tool in ("wl-copy", "grim", "slurp", "tesseract", "wtype", "chromium"):
             self.fake(tool)
+        self.fake_python(layer_shell=0)
         self.assertNotIn("eksik", self.install().stderr)
 
     def test_failing_xdg_mime_is_only_a_warning(self):

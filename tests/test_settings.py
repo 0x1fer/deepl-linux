@@ -18,7 +18,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Gdk, Gtk  # noqa: E402
 
-from deepl_linux import capture, languages, settings  # noqa: E402
+from deepl_linux import capture, languages, selection_icon, settings  # noqa: E402
 from deepl_linux.config import Config  # noqa: E402
 from deepl_linux.quick import LanguageDropDown  # noqa: E402
 
@@ -32,10 +32,11 @@ class SettingsLanguageTest(unittest.TestCase):
         for patcher in (mock.patch.object(capture, "installed_ocr_languages", return_value=[]),
                         mock.patch.object(settings, "set_autostart"),
                         mock.patch.object(settings, "autostart_enabled", return_value=False),
-                        mock.patch.object(Config, "save")):
+                        mock.patch.object(Config, "save"),
+                        mock.patch.object(selection_icon, "available", return_value=True)):
             mocks.append(patcher.start())
             self.addCleanup(patcher.stop)
-        _, self.set_autostart, _, self.save = mocks
+        _, self.set_autostart, _, self.save, self.available = mocks
 
     def dialog(self, **config):
         self.app = mock.Mock(config=Config(**config))
@@ -71,6 +72,28 @@ class SettingsLanguageTest(unittest.TestCase):
         self.select(dialog.second_row, "DE")
         dialog._on_closed()
         self.assertEqual((self.app.config.target_lang, self.app.config.second_lang), ("EN-US", "DE"))
+
+    def test_selection_icon_row(self):
+        dialog = self.dialog()
+        row = dialog.icon_row
+        self.assertEqual(row.get_title(), "Metin seçilince çeviri simgesi göster")
+        self.assertEqual(row.get_subtitle(), "Simgeye basana kadar metin DeepL'e gönderilmez")
+        self.assertTrue(row.get_sensitive() and row.get_active())
+        row.set_active(False)
+        dialog._on_closed()
+        self.assertFalse(self.app.config.selection_icon)
+
+    def test_unusable_selection_icon_row_keeps_the_saved_value(self):
+        self.available.return_value = False
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                dialog = self.dialog(selection_icon=saved)
+                self.assertFalse(dialog.icon_row.get_sensitive())
+                for need in ("gtk4-layer-shell", "Hyprland"):
+                    self.assertIn(need, dialog.icon_row.get_subtitle())
+                dialog.icon_row.set_active(not saved)
+                dialog._on_closed()
+                self.assertEqual(self.app.config.selection_icon, saved)
 
     def test_context_row(self):
         dialog = self.dialog(context="hukuk metni")

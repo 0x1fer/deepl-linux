@@ -4,7 +4,7 @@ import threading
 
 from gi.repository import Adw, GLib, Gtk
 
-from . import capture, languages
+from . import capture, languages, selection_icon
 from .api import DeepLClient, DeepLError
 from .autostart import autostart_enabled, set_autostart
 
@@ -44,8 +44,15 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.glossary_button = Gtk.Button(label="Aç", valign=Gtk.Align.CENTER)
         self.glossary_button.connect("clicked", lambda *_: app.show_glossary())
         self.glossary_row.add_suffix(self.glossary_button)
+        usable = selection_icon.available()
+        self.icon_row = Adw.SwitchRow(
+            title="Metin seçilince çeviri simgesi göster",
+            subtitle="Simgeye basana kadar metin DeepL'e gönderilmez" if usable else
+            "Kullanılamıyor: Hyprland, gtk4-layer-shell ve wl-clipboard paketleri gerekir",
+            active=cfg.selection_icon, sensitive=usable)
         for row in (self.source_row, self.target_row, self.smart_row, self.second_row,
-                    self.formality_row, self.context_row, self.glossary_row, self.close_row):
+                    self.formality_row, self.context_row, self.glossary_row, self.close_row,
+                    self.icon_row):
             tr_group.add(row)
 
         # --- OCR
@@ -145,6 +152,8 @@ class SettingsDialog(Adw.PreferencesDialog):
         cfg.smart_target = self.smart_row.get_active()
         cfg.formality = self.formality_row.codes[self.formality_row.get_selected()]
         cfg.close_on_copy = self.close_row.get_active()
+        if self.icon_row.get_sensitive():  # where it cannot work, the saved choice stays
+            cfg.selection_icon = self.icon_row.get_active()
         cfg.context = self.context_row.get_text().strip()
         cfg.history_enabled = self.history_row.get_active()
         cfg.ocr_languages = [c for c, row in self.ocr_switches.items() if row.get_active()] or ["eng"]
